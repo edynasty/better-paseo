@@ -224,7 +224,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
   const toolRunning = data.status === "running";
   const observedToolKey = data.callId ? `${agentId}:${data.callId}` : null;
   observeToolCall(observedToolKey, toolRunning, timestamp.getTime());
-  const telemetryToolDurationMs = useToolStepTelemetry(agentId, view, timestamp.getTime(), toolRunning);
+  const telemetryToolDurationMs = useToolStepTelemetry(agentId, view, timestamp.getTime(), toolRunning, data.callId);
   const resolvedToolDurationMs =
     view.durationMs ??
     (toolRunning ? undefined : telemetryToolDurationMs ?? observedToolDurationMs(observedToolKey) ?? undefined);
@@ -244,7 +244,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
   // Only a stacking host's compensation depends on whether a row comes next.
   const hostStacks = useHostStacksRows();
   const { group, anythingBelow, boundaryBelow, rowBelow, copiesBelow, copiesBelowHeight } = useTimelineToolGroup(
-    agentId, at, view, data.phase === "complete", rootRef, hostStacks && preferences.compactRowSpacing,
+    agentId, at, enrichedView, data.phase === "complete", rootRef, hostStacks && preferences.compactRowSpacing,
     timestamp.getTime(),
   );
   const groupFailed = group?.some((call) => call.status === "failed") ?? false;

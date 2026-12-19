@@ -25,8 +25,15 @@ import {
   type ToolStepMetric,
 } from "../shared/step-telemetry-rpc";
 
-type SqliteModule = typeof import("node:sqlite");
-type DatabaseSyncInstance = InstanceType<SqliteModule["DatabaseSync"]>;
+import {
+  extractPersistenceIds,
+  isSupportedTelemetryProvider,
+  readNonAgyStepTelemetry,
+  type ProviderAgentRef,
+} from "./step-telemetry-providers";
+
+export type SqliteModule = typeof import("node:sqlite");
+export type DatabaseSyncInstance = InstanceType<SqliteModule["DatabaseSync"]>;
 type ProtoValue = number | Uint8Array;
 type ProtoFieldMap = Map<number, ProtoValue[]>;
 
@@ -40,7 +47,7 @@ const MAX_TRANSCRIPT_BYTES = 48 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 64;
 
 let sqliteModule: SqliteModule | null | undefined;
-function loadSqliteModule(): SqliteModule | null {
+export function loadSqliteModule(): SqliteModule | null {
   if (sqliteModule !== undefined) return sqliteModule;
   try {
     const builtin = (process as unknown as { getBuiltinModule?: (id: string) => unknown }).getBuiltinModule?.(
@@ -287,7 +294,7 @@ function copyFileBounded(src: string, dest: string, maxBytes: number): number {
   }
 }
 
-function withReadOnlySqlite<T>(
+export function withReadOnlySqlite<T>(
   sqlite: SqliteModule,
   dbPath: string,
   fn: (db: DatabaseSyncInstance) => T,
@@ -737,7 +744,7 @@ interface CacheEntry {
 
 const telemetryCache = new Map<string, CacheEntry>();
 
-function fileStamp(path: string | null): string {
+export function fileStamp(path: string | null): string {
   if (!path) return "";
   try {
     const s = statSync(path);
@@ -791,8 +798,7 @@ export function readAgyStepTelemetry(conversationId: string): StepTelemetryRespo
   return response;
 }
 
-interface AgentIdentity {
-  provider: string;
+interface AgentIdentity extends ProviderAgentRef {
   conversationId: string | null;
   checkedAt: number;
 }
@@ -806,22 +812,28 @@ export function registerStepTelemetryServer(server: PluginServerContext): void {
   server.handle(stepTelemetryRpc, async ({ agentId }, { paseo }) => {
     const now = Date.now();
     let identity = identities.get(agentId);
+    const missingId = identity && !identity.conversationId && !identity.sessionId && !identity.nativeHandle;
     const shouldRefresh =
       !identity ||
-      (isAntigravityProvider(identity.provider) &&
-        !identity.conversationId &&
+      (isSupportedTelemetryProvider(identity.provider) &&
+        missingId &&
         now - identity.checkedAt >= MISSING_CONV_RETRY_MS);
 
     if (shouldRefresh) {
       try {
         const refreshed = await paseo.agents.ref(agentId).refresh();
         const agent = refreshed?.agent as
-          | { provider?: string; persistence?: unknown }
+          | { provider?: string; cwd?: string; createdAt?: string; persistence?: unknown }
           | undefined;
         if (agent?.provider) {
+          const ids = extractPersistenceIds(agent.persistence);
           identity = {
             provider: agent.provider,
+            cwd: typeof agent.cwd === "string" ? agent.cwd : "",
+            createdAt: typeof agent.createdAt === "string" ? agent.createdAt : "",
             conversationId: conversationIdFromPersistence(agent.persistence),
+            sessionId: ids.sessionId,
+            nativeHandle: ids.nativeHandle,
             checkedAt: now,
           };
           identities.set(agentId, identity);
@@ -835,12 +847,15 @@ export function registerStepTelemetryServer(server: PluginServerContext): void {
       }
     }
 
-    if (!identity || !isAntigravityProvider(identity.provider)) {
+    if (!identity || !isSupportedTelemetryProvider(identity.provider)) {
       return { available: false, reasoning: [], tools: [] };
     }
-    if (!identity.conversationId) {
-      return { available: true, reasoning: [], tools: [] };
+    if (isAntigravityProvider(identity.provider)) {
+      if (!identity.conversationId) {
+        return { available: true, reasoning: [], tools: [] };
+      }
+      return readAgyStepTelemetry(identity.conversationId);
     }
-    return readAgyStepTelemetry(identity.conversationId);
+    return readNonAgyStepTelemetry(identity);
   });
 }

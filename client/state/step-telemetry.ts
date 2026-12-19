@@ -66,7 +66,11 @@ function sameTelemetry(a: StepTelemetryResponse | null, b: StepTelemetryResponse
   }
   const lastTa = a.tools[a.tools.length - 1];
   const lastTb = b.tools[b.tools.length - 1];
-  if (lastTa?.stepIndex !== lastTb?.stepIndex || lastTa?.durationMs !== lastTb?.durationMs) {
+  if (
+    lastTa?.stepIndex !== lastTb?.stepIndex ||
+    lastTa?.callId !== lastTb?.callId ||
+    lastTa?.durationMs !== lastTb?.durationMs
+  ) {
     return false;
   }
   return true;
@@ -270,8 +274,19 @@ export function matchToolTelemetry(
   snapshot: StepTelemetryResponse | null,
   view: Pick<ToolCallView, "tool" | "name" | "command" | "filePath" | "title" | "shell" | "search">,
   timestampMs: number,
+  callId?: string | null,
 ): number | null {
   if (!snapshot?.available || snapshot.tools.length === 0) return null;
+
+  const trimmedCallId = typeof callId === "string" ? callId.trim() : "";
+  if (trimmedCallId) {
+    for (const item of snapshot.tools) {
+      if (item.callId === trimmedCallId && item.durationMs >= 0) {
+        return item.durationMs;
+      }
+    }
+  }
+
   if (!Number.isFinite(timestampMs) || timestampMs <= 0) return null;
 
   const family = viewToolFamily(view);
@@ -281,6 +296,7 @@ export function matchToolTelemetry(
   let bestScore = -Infinity;
 
   for (const item of snapshot.tools) {
+    if (trimmedCallId && item.callId && item.callId !== trimmedCallId) continue;
     const dist = timeDistance(timestampMs, item.startedMs, item.completedMs);
     if (dist > TOOL_TIME_WINDOW_MS) continue;
     const familyMatch = item.family === family;
@@ -338,6 +354,7 @@ export function useToolStepTelemetry(
   view: ToolCallView,
   timestampMs: number,
   running: boolean,
+  callId?: string | null,
 ): number | null {
   const snapshot = useAgentStepTelemetry(agentId);
   const wasRunningRef = useRef(running);
@@ -350,8 +367,8 @@ export function useToolStepTelemetry(
   }, [agentId, running]);
 
   const matched = useMemo(
-    () => (running || view.durationMs !== undefined ? null : matchToolTelemetry(snapshot, view, timestampMs)),
-    [snapshot, view, timestampMs, running],
+    () => (running || view.durationMs !== undefined ? null : matchToolTelemetry(snapshot, view, timestampMs, callId)),
+    [snapshot, view, timestampMs, running, callId],
   );
 
   const retriedRef = useRef(false);

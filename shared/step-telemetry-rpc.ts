@@ -16,6 +16,7 @@ export type ReasoningStepMetric = z.output<typeof reasoningStepMetricSchema>;
 
 export const toolStepMetricSchema = z.object({
   stepIndex: z.number().int().nonnegative(),
+  callId: z.string().optional(),
   name: z.string(),
   family: z.string(),
   targetHint: z.string(),

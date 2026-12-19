@@ -1,5 +1,5 @@
 import type { ToolCallView } from "./classify";
-import { summarizeTool, type ToolSummary } from "./summarize";
+import { formatDuration, summarizeTool, type ToolSummary } from "./summarize";
 
 /** File operations share a header only when both the operation and path match. */
 export function toolGroupKey(view: ToolCallView | undefined): string | undefined {
@@ -65,6 +65,21 @@ export function summarizeToolGroup(calls: readonly ToolCallView[]): ToolSummary 
       removed += Number(match[2]);
     }
     if (hasCounts) meta.push(`+${added} −${removed}`);
+  }
+  const anyRunning = calls.some((call) => call.status === "running");
+  if (!anyRunning) {
+    let totalDurationMs = 0;
+    let hasDuration = false;
+    for (const call of calls) {
+      if (typeof call.durationMs === "number" && Number.isFinite(call.durationMs) && call.durationMs >= 0) {
+        totalDurationMs += call.durationMs;
+        hasDuration = true;
+      }
+    }
+    if (hasDuration) {
+      const formatted = formatDuration(totalDurationMs);
+      if (formatted) meta.push(formatted);
+    }
   }
   return {
     ...summaries[0]!,
