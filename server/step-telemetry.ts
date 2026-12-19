@@ -28,6 +28,7 @@ import {
 import {
   extractPersistenceIds,
   isSupportedTelemetryProvider,
+  parseProviderSubagentAgentId,
   readNonAgyStepTelemetry,
   type ProviderAgentRef,
 } from "./step-telemetry-providers";
@@ -820,6 +821,40 @@ export function registerStepTelemetryServer(server: PluginServerContext): void {
 
   server.handle(stepTelemetryRpc, async ({ agentId }, { paseo }) => {
     const now = Date.now();
+    const subRef = parseProviderSubagentAgentId(agentId);
+    const lookupAgentId = subRef ? subRef.parentAgentId : agentId;
+
+    const refreshIdentity = async (): Promise<AgentIdentity | undefined> => {
+      try {
+        const refreshed = await paseo.agents.ref(lookupAgentId).refresh();
+        const agent = refreshed?.agent as
+          | { provider?: string; cwd?: string; createdAt?: string; persistence?: unknown }
+          | undefined;
+        if (agent?.provider) {
+          const ids = extractPersistenceIds(agent.persistence);
+          const next: AgentIdentity = {
+            provider: agent.provider,
+            cwd: typeof agent.cwd === "string" ? agent.cwd : "",
+            createdAt: typeof agent.createdAt === "string" ? agent.createdAt : "",
+            conversationId: conversationIdFromPersistence(agent.persistence),
+            sessionId: ids.sessionId,
+            nativeHandle: ids.nativeHandle,
+            subagentId: subRef?.subagentId ?? null,
+            checkedAt: now,
+          };
+          identities.set(agentId, next);
+          while (identities.size > IDENTITY_CACHE_MAX) {
+            const oldest = identities.keys().next().value;
+            if (oldest !== undefined) identities.delete(oldest);
+          }
+          return next;
+        }
+      } catch {
+        /* fall back to cached identity */
+      }
+      return identities.get(agentId);
+    };
+
     let identity = identities.get(agentId);
     const missingId = identity && !identity.conversationId && !identity.sessionId && !identity.nativeHandle;
     const shouldRefresh =
@@ -829,42 +864,38 @@ export function registerStepTelemetryServer(server: PluginServerContext): void {
         now - identity.checkedAt >= MISSING_CONV_RETRY_MS);
 
     if (shouldRefresh) {
-      try {
-        const refreshed = await paseo.agents.ref(agentId).refresh();
-        const agent = refreshed?.agent as
-          | { provider?: string; cwd?: string; createdAt?: string; persistence?: unknown }
-          | undefined;
-        if (agent?.provider) {
-          const ids = extractPersistenceIds(agent.persistence);
-          identity = {
-            provider: agent.provider,
-            cwd: typeof agent.cwd === "string" ? agent.cwd : "",
-            createdAt: typeof agent.createdAt === "string" ? agent.createdAt : "",
-            conversationId: conversationIdFromPersistence(agent.persistence),
-            sessionId: ids.sessionId,
-            nativeHandle: ids.nativeHandle,
-            checkedAt: now,
-          };
-          identities.set(agentId, identity);
-          while (identities.size > IDENTITY_CACHE_MAX) {
-            const oldest = identities.keys().next().value;
-            if (oldest !== undefined) identities.delete(oldest);
-          }
-        }
-      } catch {
-        /* fall back to cached identity */
-      }
+      identity = await refreshIdentity();
     }
 
     if (!identity || !isSupportedTelemetryProvider(identity.provider)) {
       return { available: false, reasoning: [], tools: [] };
     }
-    if (isAntigravityProvider(identity.provider)) {
-      if (!identity.conversationId) {
-        return { available: true, reasoning: [], tools: [] };
+
+    const readForIdentity = (id: AgentIdentity): StepTelemetryResponse => {
+      if (isAntigravityProvider(id.provider)) {
+        const convId = id.subagentId ?? id.conversationId;
+        if (!convId) {
+          return { available: true, reasoning: [], tools: [] };
+        }
+        return readAgyStepTelemetry(convId);
       }
-      return readAgyStepTelemetry(identity.conversationId);
+      return readNonAgyStepTelemetry(id);
+    };
+
+    let result = readForIdentity(identity);
+    // If a session was rewound/forked (e.g. OMP nativeHandle moved) and no steps were found, refresh identity once.
+    if (
+      !shouldRefresh &&
+      result.available &&
+      result.reasoning.length === 0 &&
+      result.tools.length === 0 &&
+      now - identity.checkedAt >= MISSING_CONV_RETRY_MS
+    ) {
+      const updated = await refreshIdentity();
+      if (updated) {
+        result = readForIdentity(updated);
+      }
     }
-    return readNonAgyStepTelemetry(identity);
+    return result;
   });
 }

@@ -23,11 +23,46 @@ export interface ProviderAgentRef {
   createdAt: string;
   sessionId: string | null;
   nativeHandle: string | null;
+  subagentId?: string | null;
 }
 
 const VALID_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const MAX_JSONL_BYTES = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 64;
+
+/**
+ * Parses Paseo's virtual timeline agentId for provider subagent panels:
+ * `provider:${encodeURIComponent(parentAgentId)}:${encodeURIComponent(subagentId)}`.
+ */
+export function parseProviderSubagentAgentId(
+  agentId: string,
+): { parentAgentId: string; subagentId: string } | null {
+  if (!agentId.startsWith("provider:")) return null;
+  const rest = agentId.slice("provider:".length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep === rest.length - 1 || rest.indexOf(":", sep + 1) !== -1) {
+    return null;
+  }
+  try {
+    const parentAgentId = decodeURIComponent(rest.slice(0, sep)).trim();
+    const subagentId = decodeURIComponent(rest.slice(sep + 1)).trim();
+    if (!parentAgentId || !subagentId) return null;
+    return { parentAgentId, subagentId };
+  } catch {
+    return null;
+  }
+}
+
+function isSafeSubagentSegment(name: string): boolean {
+  return (
+    name.length > 0 &&
+    name.length <= 160 &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("\0") &&
+    !name.includes("..")
+  );
+}
 
 interface CacheEntry {
   stamp: string;
@@ -380,25 +415,95 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
   return { available: true, reasoning, tools };
 }
 
-function locateOmpPiFile(agent: ProviderAgentRef): string | null {
-  const home = homedir();
-  const ompRoot = resolve(process.env.OMP_HOME?.trim() || join(home, ".omp"));
-  const piRoot = resolve(process.env.PI_HOME?.trim() || join(home, ".pi"));
-  const roots = [ompRoot, piRoot];
+function pathWithinRoots(filePath: string, roots: readonly string[]): boolean {
+  if (!isAbsolute(filePath) || filePath.includes("..")) return false;
+  const normalized = resolve(filePath);
+  return roots.some((r) => normalized.startsWith(r.endsWith("/") ? r : `${r}/`));
+}
 
-  if (
-    agent.nativeHandle &&
-    isAbsolute(agent.nativeHandle) &&
-    agent.nativeHandle.endsWith(".jsonl") &&
-    !agent.nativeHandle.includes("..") &&
-    roots.some((r) => agent.nativeHandle!.startsWith(r.endsWith("/") ? r : `${r}/`)) &&
-    existsSync(agent.nativeHandle)
-  ) {
-    return agent.nativeHandle;
+function readOmpParentSessionPath(jsonlPath: string, roots: readonly string[]): string | null {
+  try {
+    const raw = readFileSync(jsonlPath, "utf8").slice(0, 8192);
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.includes('"parentSession"')) continue;
+      const parsed = JSON.parse(trimmed) as { type?: unknown; parentSession?: unknown };
+      if (parsed.type === "session" && typeof parsed.parentSession === "string") {
+        const candidate = parsed.parentSession.trim();
+        if (candidate.endsWith(".jsonl") && pathWithinRoots(candidate, roots) && existsSync(candidate)) {
+          return candidate;
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+function searchOmpSubagentInDir(sessionDir: string, subagentId: string, depth: number): string | null {
+  const targetFile = `${subagentId}.jsonl`;
+  const direct = join(sessionDir, targetFile);
+  if (existsSync(direct)) return direct;
+
+  if (depth <= 0) return null;
+
+  // Nested subagents may be stored as `<sessionDir>/<ParentSub>/<ParentSub>.<ChildSub>.jsonl`.
+  const dotIdx = subagentId.indexOf(".");
+  if (dotIdx > 0) {
+    const parentSub = subagentId.slice(0, dotIdx);
+    if (isSafeSubagentSegment(parentSub)) {
+      const nested = join(sessionDir, parentSub, targetFile);
+      if (existsSync(nested)) return nested;
+    }
   }
 
-  if (!agent.sessionId || !VALID_SESSION_ID_RE.test(agent.sessionId)) return null;
-  const suffix = `_${agent.sessionId}.jsonl`;
+  try {
+    const suffix = `.${targetFile}`;
+    for (const entry of readdirSync(sessionDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === "blobs" || entry.name === "local" || entry.name === "url-search") continue;
+      const subDir = join(sessionDir, entry.name);
+      const exact = join(subDir, targetFile);
+      if (existsSync(exact)) return exact;
+      for (const child of readdirSync(subDir)) {
+        if (child.endsWith(suffix)) return join(subDir, child);
+      }
+      if (depth > 1) {
+        const deeper = searchOmpSubagentInDir(subDir, subagentId, depth - 1);
+        if (deeper) return deeper;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return null;
+}
+
+export function locateOmpPiSubagentFile(
+  parentSessionPath: string,
+  subagentId: string,
+  roots: readonly string[],
+): string | null {
+  if (!parentSessionPath.endsWith(".jsonl") || !isSafeSubagentSegment(subagentId)) return null;
+  const visited = new Set<string>();
+  let current: string | null = parentSessionPath;
+  for (let hop = 0; hop < 4 && current; hop++) {
+    if (visited.has(current)) break;
+    visited.add(current);
+    const sessionDir = current.slice(0, -".jsonl".length);
+    if (existsSync(sessionDir)) {
+      const hit = searchOmpSubagentInDir(sessionDir, subagentId, 2);
+      if (hit) return hit;
+    }
+    current = readOmpParentSessionPath(current, roots);
+  }
+  return null;
+}
+
+function locateOmpPiSessionById(sessionId: string, roots: readonly string[]): string | null {
+  if (!VALID_SESSION_ID_RE.test(sessionId)) return null;
+  const suffix = `_${sessionId}.jsonl`;
   for (const root of roots) {
     const sessionsDir = join(root, "agent", "sessions");
     try {
@@ -407,7 +512,7 @@ function locateOmpPiFile(agent: ProviderAgentRef): string | null {
         if (!proj.isDirectory()) continue;
         const projDir = join(sessionsDir, proj.name);
         for (const f of readdirSync(projDir)) {
-          if (f.endsWith(suffix) || f === `${agent.sessionId}.jsonl`) {
+          if (f.endsWith(suffix) || f === `${sessionId}.jsonl`) {
             return join(projDir, f);
           }
         }
@@ -417,6 +522,35 @@ function locateOmpPiFile(agent: ProviderAgentRef): string | null {
     }
   }
   return null;
+}
+
+function locateOmpPiFile(agent: ProviderAgentRef): string | null {
+  const home = homedir();
+  const ompRoot = resolve(process.env.OMP_HOME?.trim() || join(home, ".omp"));
+  const piRoot = resolve(process.env.PI_HOME?.trim() || join(home, ".pi"));
+  const roots = [ompRoot, piRoot];
+
+  let parentPath: string | null = null;
+  if (
+    agent.nativeHandle &&
+    agent.nativeHandle.endsWith(".jsonl") &&
+    pathWithinRoots(agent.nativeHandle, roots) &&
+    existsSync(agent.nativeHandle)
+  ) {
+    parentPath = agent.nativeHandle;
+  } else if (agent.sessionId) {
+    parentPath = locateOmpPiSessionById(agent.sessionId, roots);
+  }
+
+  if (agent.subagentId) {
+    if (parentPath) {
+      const subPath = locateOmpPiSubagentFile(parentPath, agent.subagentId, roots);
+      if (subPath) return subPath;
+    }
+    return locateOmpPiSessionById(agent.subagentId, roots);
+  }
+
+  return parentPath;
 }
 
 export function readOmpPiStepTelemetry(agent: ProviderAgentRef): StepTelemetryResponse {
@@ -1009,7 +1143,7 @@ function locateCodexRolloutSync(codexDir: string, createdAt: string, sessionId: 
 }
 
 export function readCodexStepTelemetry(agent: ProviderAgentRef): StepTelemetryResponse {
-  const sessionId = agent.sessionId;
+  const sessionId = agent.subagentId ?? agent.sessionId;
   if (!sessionId || !VALID_SESSION_ID_RE.test(sessionId)) {
     return { available: true, reasoning: [], tools: [] };
   }
@@ -1256,17 +1390,31 @@ function locateClaudeFile(agent: ProviderAgentRef): string | null {
   if (!sessionId || !VALID_SESSION_ID_RE.test(sessionId)) return null;
   const claudeDir = resolve(process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), ".claude"));
   const projects = join(claudeDir, "projects");
-  const file = `${sessionId}.jsonl`;
+
+  const resolveInProject = (projDir: string): string | null => {
+    if (agent.subagentId) {
+      if (!isSafeSubagentSegment(agent.subagentId)) return null;
+      const subDir = join(projDir, sessionId, "subagents");
+      for (const name of [`agent-${agent.subagentId}.jsonl`, `${agent.subagentId}.jsonl`]) {
+        const candidate = join(subDir, name);
+        if (existsSync(candidate)) return candidate;
+      }
+      return null;
+    }
+    const candidate = join(projDir, `${sessionId}.jsonl`);
+    return existsSync(candidate) ? candidate : null;
+  };
+
   if (agent.cwd) {
-    const guess = join(projects, claudeProjectName(agent.cwd), file);
-    if (existsSync(guess)) return guess;
+    const hit = resolveInProject(join(projects, claudeProjectName(agent.cwd)));
+    if (hit) return hit;
   }
   try {
     if (!existsSync(projects)) return null;
     for (const entry of readdirSync(projects, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      const candidate = join(projects, entry.name, file);
-      if (existsSync(candidate)) return candidate;
+      const hit = resolveInProject(join(projects, entry.name));
+      if (hit) return hit;
     }
   } catch {
     /* ignore */
@@ -1475,14 +1623,18 @@ export function readNonAgyStepTelemetry(agent: ProviderAgentRef): StepTelemetryR
     case "omp":
     case "pi":
       return readOmpPiStepTelemetry(agent);
-    case "devin":
-      return agent.sessionId ? readDevinStepTelemetry(agent.sessionId) : { available: true, reasoning: [], tools: [] };
+    case "devin": {
+      const targetId = agent.subagentId ?? agent.sessionId;
+      return targetId ? readDevinStepTelemetry(targetId) : { available: true, reasoning: [], tools: [] };
+    }
     case "codex":
       return readCodexStepTelemetry(agent);
     case "claude":
       return readClaudeStepTelemetry(agent);
-    case "opencode":
-      return agent.sessionId ? readOpenCodeStepTelemetry(agent.sessionId) : { available: true, reasoning: [], tools: [] };
+    case "opencode": {
+      const targetId = agent.subagentId ?? agent.sessionId;
+      return targetId ? readOpenCodeStepTelemetry(targetId) : { available: true, reasoning: [], tools: [] };
+    }
     default:
       return { available: false, reasoning: [], tools: [] };
   }

@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   formatTokens,
@@ -17,12 +20,14 @@ import {
 import {
   extractPersistenceIds,
   isSupportedTelemetryProvider,
+  locateOmpPiSubagentFile,
   parseClaudeStepTelemetry,
   parseCodexRolloutTelemetry,
   parseCodexThreadItems,
   parseDevinStepTelemetry,
   parseOmpPiStepTelemetry,
   parseOpenCodeStepTelemetry,
+  parseProviderSubagentAgentId,
 } from "../../server/step-telemetry-providers";
 import { summarizeToolGroup } from "../../client/tools/group";
 import {
@@ -612,5 +617,53 @@ describe("multi-provider step telemetry parsers", () => {
       family: "shell",
       durationMs: 750,
     });
+  });
+
+  it("parses Paseo virtual provider subagent agentIds", () => {
+    expect(parseProviderSubagentAgentId("provider:parent-123:RuntimeInventory")).toEqual({
+      parentAgentId: "parent-123",
+      subagentId: "RuntimeInventory",
+    });
+    expect(parseProviderSubagentAgentId("provider:parent%3A1:Nested.Sub%202")).toEqual({
+      parentAgentId: "parent:1",
+      subagentId: "Nested.Sub 2",
+    });
+    expect(parseProviderSubagentAgentId("3c00f381-31fe-4710-80fa-ef323b704d9b")).toBeNull();
+    expect(parseProviderSubagentAgentId("provider:only-parent:")).toBeNull();
+    expect(parseProviderSubagentAgentId("provider:a:b:c")).toBeNull();
+  });
+
+  it("locates direct, nested, and ancestor-forked OMP subagent JSONL files safely", () => {
+    const root = mkdtempSync(join(tmpdir(), "bp-omp-sub-"));
+    try {
+      const projDir = join(root, "agent", "sessions", "-workspace-demo");
+      const origBase = join(projDir, "2026-12-19T07-00-00-000Z_orig-id");
+      const forkBase = join(projDir, "2026-12-19T08-00-00-000Z_fork-id");
+      mkdirSync(join(origBase, "ParentSub"), { recursive: true });
+      mkdirSync(forkBase, { recursive: true });
+
+      const origFile = `${origBase}.jsonl`;
+      const forkFile = `${forkBase}.jsonl`;
+      writeFileSync(origFile, `${JSON.stringify({ type: "session", id: "orig-id" })}\n`);
+      writeFileSync(
+        forkFile,
+        `${JSON.stringify({ type: "session", id: "fork-id", parentSession: origFile })}\n`,
+      );
+
+      const directSub = join(forkBase, "RuntimeInventory.jsonl");
+      const nestedSub = join(origBase, "ParentSub", "ParentSub.ChildSub.jsonl");
+      const ancestorSub = join(origBase, "EarlierTask.jsonl");
+      writeFileSync(directSub, "");
+      writeFileSync(nestedSub, "");
+      writeFileSync(ancestorSub, "");
+
+      expect(locateOmpPiSubagentFile(forkFile, "RuntimeInventory", [root])).toBe(directSub);
+      expect(locateOmpPiSubagentFile(forkFile, "ParentSub.ChildSub", [root])).toBe(nestedSub);
+      expect(locateOmpPiSubagentFile(forkFile, "EarlierTask", [root])).toBe(ancestorSub);
+      expect(locateOmpPiSubagentFile(forkFile, "../escape", [root])).toBeNull();
+      expect(locateOmpPiSubagentFile(forkFile, "a/b", [root])).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });
