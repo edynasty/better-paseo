@@ -129,12 +129,12 @@ export function reasoningHeaderText(
   durationMs: number | null,
   tps: number | null = null,
   ttftMs: number | null = null,
-  totalTokens: number | null = null,
+  outputTokens: number | null = null,
 ): ReasoningHeaderText {
   const duration = formatDuration(durationMs);
   const ttftLabel = formatTtft(ttftMs);
   const tpsLabel = formatTps(tps);
-  const tokensLabel = formatTokens(totalTokens);
+  const tokensLabel = formatTokens(outputTokens);
   if (streaming) {
     if (segmentation.kind === "sections") {
       const sections = segmentation.sections;

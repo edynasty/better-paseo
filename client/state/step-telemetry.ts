@@ -62,7 +62,7 @@ function sameTelemetry(a: StepTelemetryResponse | null, b: StepTelemetryResponse
     lastRa?.durationMs !== lastRb?.durationMs ||
     lastRa?.ttftMs !== lastRb?.ttftMs ||
     lastRa?.tps !== lastRb?.tps ||
-    lastRa?.totalTokens !== lastRb?.totalTokens
+    lastRa?.outputTokens !== lastRb?.outputTokens
   ) {
     return false;
   }
@@ -177,9 +177,9 @@ export function matchReasoningTelemetry(
   snapshot: StepTelemetryResponse | null,
   text: string,
   timestampMs: number,
-): { durationMs: number | null; ttftMs: number | null; tps: number | null; totalTokens: number | null } {
+): { durationMs: number | null; ttftMs: number | null; tps: number | null; outputTokens: number | null } {
   if (!snapshot?.available || snapshot.reasoning.length === 0) {
-    return { durationMs: null, ttftMs: null, tps: null, totalTokens: null };
+    return { durationMs: null, ttftMs: null, tps: null, outputTokens: null };
   }
   const key = normalizeThoughtKey(text);
   const candidates = snapshot.reasoning;
@@ -188,7 +188,7 @@ export function matchReasoningTelemetry(
     durationMs: hit.durationMs > 0 ? hit.durationMs : null,
     ttftMs: hit.ttftMs != null && hit.ttftMs > 0 ? hit.ttftMs : null,
     tps: hit.tps,
-    totalTokens: hit.totalTokens != null && hit.totalTokens > 0 ? hit.totalTokens : null,
+    outputTokens: hit.outputTokens > 0 ? hit.outputTokens : null,
   });
 
   if (key.length >= 12) {
@@ -234,7 +234,7 @@ export function matchReasoningTelemetry(
     }
   }
 
-  return { durationMs: null, ttftMs: null, tps: null, totalTokens: null };
+  return { durationMs: null, ttftMs: null, tps: null, outputTokens: null };
 }
 
 function viewToolFamily(view: Pick<ToolCallView, "tool" | "name">): string {
@@ -320,7 +320,7 @@ export function useReasoningStepTelemetry(
   text: string,
   timestampMs: number,
   streaming: boolean,
-): { durationMs: number | null; ttftMs: number | null; tps: number | null; totalTokens: number | null } {
+): { durationMs: number | null; ttftMs: number | null; tps: number | null; outputTokens: number | null } {
   const snapshot = useAgentStepTelemetry(agentId);
   const wasStreamingRef = useRef(streaming);
 
@@ -334,7 +334,7 @@ export function useReasoningStepTelemetry(
   const result = useMemo(
     () =>
       streaming
-        ? { durationMs: null, ttftMs: null, tps: null, totalTokens: null }
+        ? { durationMs: null, ttftMs: null, tps: null, outputTokens: null }
         : matchReasoningTelemetry(snapshot, text, timestampMs),
     [snapshot, text, timestampMs, streaming],
   );
@@ -348,13 +348,13 @@ export function useReasoningStepTelemetry(
       result.durationMs === null &&
       result.ttftMs === null &&
       result.tps === null &&
-      result.totalTokens === null &&
+      result.outputTokens === null &&
       !retriedRef.current
     ) {
       retriedRef.current = true;
       notifyStepTelemetrySettled(agentId);
     }
-  }, [agentId, streaming, snapshot?.available, result.durationMs, result.ttftMs, result.tps, result.totalTokens]);
+  }, [agentId, streaming, snapshot?.available, result.durationMs, result.ttftMs, result.tps, result.outputTokens]);
 
   return result;
 }

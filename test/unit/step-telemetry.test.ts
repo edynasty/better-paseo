@@ -223,13 +223,13 @@ describe("client step telemetry matching and rendering", () => {
       durationMs: 4_000,
       ttftMs: 2_000,
       tps: 160,
-      totalTokens: 24_500,
+      outputTokens: 320,
     });
     expect(matchReasoningTelemetry(snapshot, "Inspecting the timeline code.", 57_000)).toEqual({
       durationMs: 8_000,
       ttftMs: 4_000,
       tps: 200,
-      totalTokens: 51_200,
+      outputTokens: 800,
     });
   });
 
@@ -256,20 +256,20 @@ describe("client step telemetry matching and rendering", () => {
     expect(observedToolDurationMs("agent:call-1")).toBe(1_450);
   });
 
-  it("renders duration, TTFT, TPS, and total tokens separated by | in reasoning header meta", () => {
+  it("renders duration, TTFT, TPS, and output tokens separated by | in reasoning header meta", () => {
     const prose = segmentReasoning("Checking the timeline renderer.");
-    expect(reasoningHeaderText(prose, false, 12_300, 194.2, 4_210, 42_340)).toEqual({
+    expect(reasoningHeaderText(prose, false, 12_300, 194.2, 4_210, 1_484)).toEqual({
       verb: "Thought",
       preview: "Checking the timeline renderer.",
-      meta: ["12s | TTFT 4.2s | 194/s | 42.3K"],
+      meta: ["12s | TTFT 4.2s | 194/s | 1.5K"],
     });
-    expect(reasoningHeaderText(prose, true, 12_300, 194.2, 4_210, 42_340).meta).toEqual([]);
+    expect(reasoningHeaderText(prose, true, 12_300, 194.2, 4_210, 1_484).meta).toEqual([]);
 
     const singleSection = segmentReasoning("**Inspecting telemetry**\n\nChecking files.");
-    expect(reasoningHeaderText(singleSection, false, 7_732, 191.5, 6_249, 26_143)).toEqual({
+    expect(reasoningHeaderText(singleSection, false, 7_732, 191.5, 6_249, 284)).toEqual({
       verb: "Thought",
       preview: "Inspecting telemetry",
-      meta: ["8s | TTFT 6.2s | 192/s | 26.1K"],
+      meta: ["8s | TTFT 6.2s | 192/s | 284"],
     });
   });
 

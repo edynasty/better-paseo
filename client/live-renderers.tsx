@@ -412,7 +412,7 @@ function LiveReasoningRendererBody({
   const durationMs = streaming ? null : (reasoningTelemetry.durationMs ?? observedDurationMs(storeKey));
   const ttftMs = streaming ? null : reasoningTelemetry.ttftMs;
   const tps = streaming ? null : reasoningTelemetry.tps;
-  const totalTokens = streaming ? null : reasoningTelemetry.totalTokens;
+  const outputTokens = streaming ? null : reasoningTelemetry.outputTokens;
   const hostSlotKey = useRef(`thought:${agentId}:${timestamp.getTime()}`).current;
   const tailKey = useTextItemTailKey(agentId, "thought", at, text);
   const isTail = useTimelineTailSlot(agentId, tailKey.key, tailKey.previous, at, false);
@@ -441,7 +441,7 @@ function LiveReasoningRendererBody({
           durationMs={durationMs}
           ttftMs={ttftMs}
           tps={tps}
-          totalTokens={totalTokens}
+          outputTokens={outputTokens}
           expanded={expanded}
           onToggle={toggle}
           tokens={tokens}
