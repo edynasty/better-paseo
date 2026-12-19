@@ -70,10 +70,10 @@ describe("shared step telemetry helpers", () => {
     expect(formatTtft(65_000)).toBe("TTFT 1m 05s");
     expect(formatTokens(null)).toBeNull();
     expect(formatTokens(0)).toBeNull();
-    expect(formatTokens(850)).toBe("850 tok");
-    expect(formatTokens(42_340)).toBe("42.3K tok");
-    expect(formatTokens(128_400)).toBe("128K tok");
-    expect(formatTokens(1_250_000)).toBe("1.25M tok");
+    expect(formatTokens(850)).toBe("850");
+    expect(formatTokens(42_340)).toBe("42.3K");
+    expect(formatTokens(128_400)).toBe("128K");
+    expect(formatTokens(1_250_000)).toBe("1.25M");
     expect(toolbarLabel("TTFT 4.2s", "zh")).toBe("TTFT 4.2s");
     expect(toolbarLabel("TTFT 4.2s", "en")).toBe("TTFT 4.2s");
   });
@@ -261,7 +261,7 @@ describe("client step telemetry matching and rendering", () => {
     expect(reasoningHeaderText(prose, false, 12_300, 194.2, 4_210, 42_340)).toEqual({
       verb: "Thought",
       preview: "Checking the timeline renderer.",
-      meta: ["12s | TTFT 4.2s | 194/s | 42.3K tok"],
+      meta: ["12s | TTFT 4.2s | 194/s | 42.3K"],
     });
     expect(reasoningHeaderText(prose, true, 12_300, 194.2, 4_210, 42_340).meta).toEqual([]);
 
@@ -269,7 +269,7 @@ describe("client step telemetry matching and rendering", () => {
     expect(reasoningHeaderText(singleSection, false, 7_732, 191.5, 6_249, 26_143)).toEqual({
       verb: "Thought",
       preview: "Inspecting telemetry",
-      meta: ["8s | TTFT 6.2s | 192/s | 26.1K tok"],
+      meta: ["8s | TTFT 6.2s | 192/s | 26.1K"],
     });
   });
 

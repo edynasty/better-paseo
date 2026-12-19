@@ -110,15 +110,15 @@ export function formatTtft(ttftMs: number | null | undefined): string | null {
   return `TTFT ${minutes}m ${rest < 10 ? "0" : ""}${rest}s`;
 }
 
-/** Formats total tokens compactly (`850 tok`, `42.3K tok`, `128K tok`, `1.2M tok`). */
+/** Formats total tokens compactly (`850`, `42.3K`, `128K`, `1.25M`). */
 export function formatTokens(tokens: number | null | undefined): string | null {
   if (tokens == null || !Number.isFinite(tokens) || tokens <= 0) return null;
-  if (tokens < 1_000) return `${Math.round(tokens)} tok`;
+  if (tokens < 1_000) return `${Math.round(tokens)}`;
   if (tokens < 100_000) {
     const k = (tokens / 1_000).toFixed(1).replace(/\.0$/, "");
-    return `${k}K tok`;
+    return `${k}K`;
   }
-  if (tokens < 1_000_000) return `${Math.round(tokens / 1_000)}K tok`;
+  if (tokens < 1_000_000) return `${Math.round(tokens / 1_000)}K`;
   const m = (tokens / 1_000_000).toFixed(2).replace(/\.?0+$/, "");
-  return `${m}M tok`;
+  return `${m}M`;
 }
