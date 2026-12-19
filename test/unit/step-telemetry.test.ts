@@ -1,10 +1,12 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   formatTps,
+  formatTtft,
   normalizeThoughtKey,
   normalizeToolFamily,
   type StepTelemetryResponse,
 } from "../../shared/step-telemetry-rpc";
+import { toolbarLabel } from "../../client/i18n/toolbar-strings";
 import {
   combineStepTelemetry,
   conversationIdFromPersistence,
@@ -55,11 +57,18 @@ describe("shared step telemetry helpers", () => {
     expect(normalizeToolFamily("mcp_github_get_issue")).toBe("mcp");
   });
 
-  it("formats TPS values compactly", () => {
+  it("formats TPS and TTFT values compactly and translates TTFT to zh", () => {
     expect(formatTps(null)).toBeNull();
     expect(formatTps(0)).toBeNull();
     expect(formatTps(194.6)).toBe("195/s");
     expect(formatTps(8.42)).toBe("8.4/s");
+    expect(formatTtft(null)).toBeNull();
+    expect(formatTtft(0)).toBeNull();
+    expect(formatTtft(420)).toBe("TTFT 420ms");
+    expect(formatTtft(4210)).toBe("TTFT 4.2s");
+    expect(formatTtft(65_000)).toBe("TTFT 1m 05s");
+    expect(toolbarLabel("TTFT 4.2s", "zh")).toBe("首字 4.2s");
+    expect(toolbarLabel("TTFT 4.2s", "en")).toBe("TTFT 4.2s");
   });
 });
 
@@ -203,10 +212,12 @@ describe("client step telemetry matching and rendering", () => {
   it("matches duplicate thought text using closest timestamp", () => {
     expect(matchReasoningTelemetry(snapshot, "Inspecting the timeline code.", 13_500)).toEqual({
       durationMs: 4_000,
+      ttftMs: 2_000,
       tps: 160,
     });
     expect(matchReasoningTelemetry(snapshot, "Inspecting the timeline code.", 57_000)).toEqual({
       durationMs: 8_000,
+      ttftMs: 4_000,
       tps: 200,
     });
   });
@@ -234,14 +245,14 @@ describe("client step telemetry matching and rendering", () => {
     expect(observedToolDurationMs("agent:call-1")).toBe(1_450);
   });
 
-  it("renders duration and TPS in reasoning header meta", () => {
+  it("renders duration, TTFT, and TPS in reasoning header meta", () => {
     const prose = segmentReasoning("Checking the timeline renderer.");
-    expect(reasoningHeaderText(prose, false, 12_300, 194.2)).toEqual({
+    expect(reasoningHeaderText(prose, false, 12_300, 194.2, 4_210)).toEqual({
       verb: "Thought",
       preview: "Checking the timeline renderer.",
-      meta: ["12s", "194/s"],
+      meta: ["12s", "TTFT 4.2s", "194/s"],
     });
-    expect(reasoningHeaderText(prose, true, 12_300, 194.2).meta).toEqual([]);
+    expect(reasoningHeaderText(prose, true, 12_300, 194.2, 4_210).meta).toEqual([]);
   });
 
   it("renders duration in Read tool summary meta when present", () => {

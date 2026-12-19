@@ -11,7 +11,7 @@
  * Pure, so the table is unit tested; the header component only draws it.
  */
 import type { ReasoningSegmentation } from "./segment";
-import { formatTps } from "../../shared/step-telemetry-rpc";
+import { formatTps, formatTtft } from "../../shared/step-telemetry-rpc";
 
 export interface ReasoningHeaderText {
   verb: "Thinking" | "Thought";
@@ -128,8 +128,10 @@ export function reasoningHeaderText(
   streaming: boolean,
   durationMs: number | null,
   tps: number | null = null,
+  ttftMs: number | null = null,
 ): ReasoningHeaderText {
   const duration = formatDuration(durationMs);
+  const ttftLabel = formatTtft(ttftMs);
   const tpsLabel = formatTps(tps);
   if (streaming) {
     if (segmentation.kind === "sections") {
@@ -151,11 +153,13 @@ export function reasoningHeaderText(
     const steps = segmentation.steps;
     const meta = [`${steps} ${steps === 1 ? "step" : "steps"}`];
     if (duration) meta.push(duration);
+    if (ttftLabel) meta.push(ttftLabel);
     if (tpsLabel) meta.push(tpsLabel);
     return { verb: "Thought", preview: "", meta };
   }
   const meta: string[] = [];
   if (duration) meta.push(duration);
+  if (ttftLabel) meta.push(ttftLabel);
   if (tpsLabel) meta.push(tpsLabel);
   return {
     verb: "Thought",

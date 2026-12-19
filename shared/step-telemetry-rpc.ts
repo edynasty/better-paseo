@@ -96,3 +96,15 @@ export function formatTps(tps: number | null | undefined): string | null {
   if (tps < 10) return `${tps.toFixed(1)}/s`;
   return `${Math.round(tps)}/s`;
 }
+
+/** Formats time-to-first-token compactly (`TTFT 420ms`, `TTFT 4.2s`, `TTFT 1m 05s`). */
+export function formatTtft(ttftMs: number | null | undefined): string | null {
+  if (ttftMs == null || !Number.isFinite(ttftMs) || ttftMs <= 0) return null;
+  if (ttftMs < 1000) return `TTFT ${Math.round(ttftMs)}ms`;
+  const seconds = ttftMs / 1000;
+  if (seconds < 60) return `TTFT ${seconds.toFixed(1)}s`;
+  const totalSeconds = Math.round(seconds);
+  const minutes = Math.floor(totalSeconds / 60);
+  const rest = totalSeconds % 60;
+  return `TTFT ${minutes}m ${rest < 10 ? "0" : ""}${rest}s`;
+}

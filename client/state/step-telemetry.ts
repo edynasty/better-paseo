@@ -60,6 +60,7 @@ function sameTelemetry(a: StepTelemetryResponse | null, b: StepTelemetryResponse
   if (
     lastRa?.stepIndex !== lastRb?.stepIndex ||
     lastRa?.durationMs !== lastRb?.durationMs ||
+    lastRa?.ttftMs !== lastRb?.ttftMs ||
     lastRa?.tps !== lastRb?.tps
   ) {
     return false;
@@ -175,9 +176,9 @@ export function matchReasoningTelemetry(
   snapshot: StepTelemetryResponse | null,
   text: string,
   timestampMs: number,
-): { durationMs: number | null; tps: number | null } {
+): { durationMs: number | null; ttftMs: number | null; tps: number | null } {
   if (!snapshot?.available || snapshot.reasoning.length === 0) {
-    return { durationMs: null, tps: null };
+    return { durationMs: null, ttftMs: null, tps: null };
   }
   const key = normalizeThoughtKey(text);
   const candidates = snapshot.reasoning;
@@ -194,6 +195,7 @@ export function matchReasoningTelemetry(
       const hit = exactMatches[0]!;
       return {
         durationMs: hit.durationMs > 0 ? hit.durationMs : null,
+        ttftMs: hit.ttftMs != null && hit.ttftMs > 0 ? hit.ttftMs : null,
         tps: hit.tps,
       };
     }
@@ -210,6 +212,7 @@ export function matchReasoningTelemetry(
       }
       return {
         durationMs: best.durationMs > 0 ? best.durationMs : null,
+        ttftMs: best.ttftMs != null && best.ttftMs > 0 ? best.ttftMs : null,
         tps: best.tps,
       };
     }
@@ -230,12 +233,13 @@ export function matchReasoningTelemetry(
     if (best && bestDist <= REASONING_TIME_WINDOW_MS) {
       return {
         durationMs: best.durationMs > 0 ? best.durationMs : null,
+        ttftMs: best.ttftMs != null && best.ttftMs > 0 ? best.ttftMs : null,
         tps: best.tps,
       };
     }
   }
 
-  return { durationMs: null, tps: null };
+  return { durationMs: null, ttftMs: null, tps: null };
 }
 
 function viewToolFamily(view: Pick<ToolCallView, "tool" | "name">): string {
@@ -321,7 +325,7 @@ export function useReasoningStepTelemetry(
   text: string,
   timestampMs: number,
   streaming: boolean,
-): { durationMs: number | null; tps: number | null } {
+): { durationMs: number | null; ttftMs: number | null; tps: number | null } {
   const snapshot = useAgentStepTelemetry(agentId);
   const wasStreamingRef = useRef(streaming);
 
@@ -333,18 +337,18 @@ export function useReasoningStepTelemetry(
   }, [agentId, streaming]);
 
   const result = useMemo(
-    () => (streaming ? { durationMs: null, tps: null } : matchReasoningTelemetry(snapshot, text, timestampMs)),
+    () => (streaming ? { durationMs: null, ttftMs: null, tps: null } : matchReasoningTelemetry(snapshot, text, timestampMs)),
     [snapshot, text, timestampMs, streaming],
   );
 
   // If a completed reasoning item mounted before SQLite flushed, schedule one delayed refresh.
   const retriedRef = useRef(false);
   useEffect(() => {
-    if (!streaming && snapshot?.available && result.durationMs === null && result.tps === null && !retriedRef.current) {
+    if (!streaming && snapshot?.available && result.durationMs === null && result.ttftMs === null && result.tps === null && !retriedRef.current) {
       retriedRef.current = true;
       notifyStepTelemetrySettled(agentId);
     }
-  }, [agentId, streaming, snapshot?.available, result.durationMs, result.tps]);
+  }, [agentId, streaming, snapshot?.available, result.durationMs, result.ttftMs, result.tps]);
 
   return result;
 }

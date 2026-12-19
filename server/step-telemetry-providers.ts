@@ -1299,10 +1299,15 @@ export function parseOpenCodeStepTelemetry(
       const msg = msgStats.get(row.message_id);
       const msgDur =
         msg && msg.updatedMs > msg.createdMs ? msg.updatedMs - msg.createdMs : 0;
+      const ttftMs =
+        msg && msg.createdMs > 0 && startMs > msg.createdMs && startMs - msg.createdMs < 600_000
+          ? startMs - msg.createdMs
+          : null;
       const durationMs = partDur > 0 ? partDur : msgDur;
       const outputTokens = msg?.outputTokens ?? 0;
       const speed = resolveStepTps({
         outputTokens,
+        ttftMs,
         durationMs: msgDur > 0 ? msgDur : durationMs > 0 ? durationMs : null,
       });
       if (durationMs <= 0 && speed.tps == null) continue;
@@ -1312,7 +1317,7 @@ export function parseOpenCodeStepTelemetry(
         createdMs: startMs,
         finishedMs: endMs,
         durationMs,
-        ttftMs: null,
+        ttftMs,
         streamingMs: null,
         outputTokens,
         tps: speed.tps,
