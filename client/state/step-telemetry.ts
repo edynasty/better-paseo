@@ -61,7 +61,8 @@ function sameTelemetry(a: StepTelemetryResponse | null, b: StepTelemetryResponse
     lastRa?.stepIndex !== lastRb?.stepIndex ||
     lastRa?.durationMs !== lastRb?.durationMs ||
     lastRa?.ttftMs !== lastRb?.ttftMs ||
-    lastRa?.tps !== lastRb?.tps
+    lastRa?.tps !== lastRb?.tps ||
+    lastRa?.totalTokens !== lastRb?.totalTokens
   ) {
     return false;
   }
@@ -176,12 +177,19 @@ export function matchReasoningTelemetry(
   snapshot: StepTelemetryResponse | null,
   text: string,
   timestampMs: number,
-): { durationMs: number | null; ttftMs: number | null; tps: number | null } {
+): { durationMs: number | null; ttftMs: number | null; tps: number | null; totalTokens: number | null } {
   if (!snapshot?.available || snapshot.reasoning.length === 0) {
-    return { durationMs: null, ttftMs: null, tps: null };
+    return { durationMs: null, ttftMs: null, tps: null, totalTokens: null };
   }
   const key = normalizeThoughtKey(text);
   const candidates = snapshot.reasoning;
+
+  const toResult = (hit: ReasoningStepMetric) => ({
+    durationMs: hit.durationMs > 0 ? hit.durationMs : null,
+    ttftMs: hit.ttftMs != null && hit.ttftMs > 0 ? hit.ttftMs : null,
+    tps: hit.tps,
+    totalTokens: hit.totalTokens != null && hit.totalTokens > 0 ? hit.totalTokens : null,
+  });
 
   if (key.length >= 12) {
     const exactMatches: ReasoningStepMetric[] = [];
@@ -192,12 +200,7 @@ export function matchReasoningTelemetry(
       }
     }
     if (exactMatches.length === 1) {
-      const hit = exactMatches[0]!;
-      return {
-        durationMs: hit.durationMs > 0 ? hit.durationMs : null,
-        ttftMs: hit.ttftMs != null && hit.ttftMs > 0 ? hit.ttftMs : null,
-        tps: hit.tps,
-      };
+      return toResult(exactMatches[0]!);
     }
     if (exactMatches.length > 1) {
       let best = exactMatches[0]!;
@@ -210,11 +213,7 @@ export function matchReasoningTelemetry(
           bestDist = dist;
         }
       }
-      return {
-        durationMs: best.durationMs > 0 ? best.durationMs : null,
-        ttftMs: best.ttftMs != null && best.ttftMs > 0 ? best.ttftMs : null,
-        tps: best.tps,
-      };
+      return toResult(best);
     }
   }
 
@@ -231,15 +230,11 @@ export function matchReasoningTelemetry(
       }
     }
     if (best && bestDist <= REASONING_TIME_WINDOW_MS) {
-      return {
-        durationMs: best.durationMs > 0 ? best.durationMs : null,
-        ttftMs: best.ttftMs != null && best.ttftMs > 0 ? best.ttftMs : null,
-        tps: best.tps,
-      };
+      return toResult(best);
     }
   }
 
-  return { durationMs: null, ttftMs: null, tps: null };
+  return { durationMs: null, ttftMs: null, tps: null, totalTokens: null };
 }
 
 function viewToolFamily(view: Pick<ToolCallView, "tool" | "name">): string {
@@ -325,7 +320,7 @@ export function useReasoningStepTelemetry(
   text: string,
   timestampMs: number,
   streaming: boolean,
-): { durationMs: number | null; ttftMs: number | null; tps: number | null } {
+): { durationMs: number | null; ttftMs: number | null; tps: number | null; totalTokens: number | null } {
   const snapshot = useAgentStepTelemetry(agentId);
   const wasStreamingRef = useRef(streaming);
 
@@ -337,18 +332,29 @@ export function useReasoningStepTelemetry(
   }, [agentId, streaming]);
 
   const result = useMemo(
-    () => (streaming ? { durationMs: null, ttftMs: null, tps: null } : matchReasoningTelemetry(snapshot, text, timestampMs)),
+    () =>
+      streaming
+        ? { durationMs: null, ttftMs: null, tps: null, totalTokens: null }
+        : matchReasoningTelemetry(snapshot, text, timestampMs),
     [snapshot, text, timestampMs, streaming],
   );
 
   // If a completed reasoning item mounted before SQLite flushed, schedule one delayed refresh.
   const retriedRef = useRef(false);
   useEffect(() => {
-    if (!streaming && snapshot?.available && result.durationMs === null && result.ttftMs === null && result.tps === null && !retriedRef.current) {
+    if (
+      !streaming &&
+      snapshot?.available &&
+      result.durationMs === null &&
+      result.ttftMs === null &&
+      result.tps === null &&
+      result.totalTokens === null &&
+      !retriedRef.current
+    ) {
       retriedRef.current = true;
       notifyStepTelemetrySettled(agentId);
     }
-  }, [agentId, streaming, snapshot?.available, result.durationMs, result.ttftMs, result.tps]);
+  }, [agentId, streaming, snapshot?.available, result.durationMs, result.ttftMs, result.tps, result.totalTokens]);
 
   return result;
 }

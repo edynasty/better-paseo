@@ -10,6 +10,7 @@ export const reasoningStepMetricSchema = z.object({
   ttftMs: z.number().nonnegative().nullable(),
   streamingMs: z.number().nonnegative().nullable(),
   outputTokens: z.number().nonnegative(),
+  totalTokens: z.number().nonnegative().optional(),
   tps: z.number().positive().nullable(),
 });
 export type ReasoningStepMetric = z.output<typeof reasoningStepMetricSchema>;
@@ -107,4 +108,17 @@ export function formatTtft(ttftMs: number | null | undefined): string | null {
   const minutes = Math.floor(totalSeconds / 60);
   const rest = totalSeconds % 60;
   return `TTFT ${minutes}m ${rest < 10 ? "0" : ""}${rest}s`;
+}
+
+/** Formats total tokens compactly (`850 tok`, `42.3K tok`, `128K tok`, `1.2M tok`). */
+export function formatTokens(tokens: number | null | undefined): string | null {
+  if (tokens == null || !Number.isFinite(tokens) || tokens <= 0) return null;
+  if (tokens < 1_000) return `${Math.round(tokens)} tok`;
+  if (tokens < 100_000) {
+    const k = (tokens / 1_000).toFixed(1).replace(/\.0$/, "");
+    return `${k}K tok`;
+  }
+  if (tokens < 1_000_000) return `${Math.round(tokens / 1_000)}K tok`;
+  const m = (tokens / 1_000_000).toFixed(2).replace(/\.?0+$/, "");
+  return `${m}M tok`;
 }

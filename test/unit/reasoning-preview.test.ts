@@ -53,9 +53,9 @@ describe("header text", () => {
       expected: { verb: "Thought", preview: "", meta: ["2 steps"] },
     },
     {
-      state: "one step is singular",
+      state: "single section hides redundant 1-step count and previews its title",
       result: reasoningHeaderText(segmentReasoning("**Only**\n\nx"), false, null),
-      expected: { verb: "Thought", preview: "", meta: ["1 step"] },
+      expected: { verb: "Thought", preview: "Only", meta: [] },
     },
     {
       state: "streaming intro before any title previews the intro",

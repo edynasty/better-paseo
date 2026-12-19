@@ -476,6 +476,7 @@ function locateConversationArtifacts(
 interface RawGeneration {
   stepIndices: number[];
   outputTokens: number;
+  totalTokens?: number;
   ttftMs: number | null;
   streamingMs: number | null;
 }
@@ -552,9 +553,13 @@ export function readDbStepData(db: DatabaseSyncInstance): {
         for (const rawStep of generation.get(2) ?? []) {
           stepIndices.push(...decodePackedVarints(rawStep));
         }
+        const inputTokens = firstField(usage, 2, 0);
+        const outputTokens = firstField(usage, 3, 0);
+        const cacheReadTokens = firstField(usage, 5, 0);
         generations.push({
           stepIndices,
-          outputTokens: firstField(usage, 3, 0),
+          outputTokens,
+          totalTokens: inputTokens + cacheReadTokens + outputTokens,
           ttftMs: decodeMilliseconds(firstField(chat, 11)),
           streamingMs: decodeMilliseconds(firstField(chat, 12)),
         });
@@ -641,6 +646,7 @@ export function combineStepTelemetry(
     const outputTokens =
       (gen?.outputTokens && gen.outputTokens > 0 ? gen.outputTokens : null) ??
       (typeof step.output_tokens === "number" && step.output_tokens > 0 ? step.output_tokens : 0);
+    const totalTokens = gen?.totalTokens && gen.totalTokens > 0 ? gen.totalTokens : outputTokens;
 
     const speed = resolveStepTps({
       outputTokens,
@@ -650,11 +656,11 @@ export function combineStepTelemetry(
     });
 
     const thoughtKey = normalizeThoughtKey(step.thinking);
-    if (stepIdx >= 0 && (thoughtKey || speed.durationMs != null || speed.tps != null)) {
+    if (stepIdx >= 0 && (thoughtKey || speed.durationMs != null || speed.tps != null || totalTokens > 0)) {
       const resolvedDur = speed.durationMs ?? 0;
       const resolvedCreated = createdMs ?? (finishedMs != null ? finishedMs - resolvedDur : 0);
       const resolvedFinished = finishedMs ?? resolvedCreated + resolvedDur;
-      if (resolvedDur > 0 || speed.tps != null) {
+      if (resolvedDur > 0 || speed.tps != null || totalTokens > 0) {
         coveredPlannerSteps.add(stepIdx);
         reasoning.push({
           stepIndex: stepIdx,
@@ -665,6 +671,7 @@ export function combineStepTelemetry(
           ttftMs: gen?.ttftMs ?? null,
           streamingMs: gen?.streamingMs ?? null,
           outputTokens,
+          ...(totalTokens > 0 ? { totalTokens } : {}),
           tps: speed.tps,
         });
       }
@@ -713,7 +720,8 @@ export function combineStepTelemetry(
       streamingMs: gen.streamingMs,
       durationMs: wallDurationMs,
     });
-    if ((speed.durationMs ?? 0) <= 0 && speed.tps == null) continue;
+    const totalTokens = gen.totalTokens && gen.totalTokens > 0 ? gen.totalTokens : gen.outputTokens;
+    if ((speed.durationMs ?? 0) <= 0 && speed.tps == null && totalTokens <= 0) continue;
     const resolvedDur = speed.durationMs ?? 0;
     const resolvedCreated = createdMs ?? (finishedMs != null ? finishedMs - resolvedDur : 0);
     const resolvedFinished = finishedMs ?? resolvedCreated + resolvedDur;
@@ -726,6 +734,7 @@ export function combineStepTelemetry(
       ttftMs: gen.ttftMs,
       streamingMs: gen.streamingMs,
       outputTokens: gen.outputTokens,
+      ...(totalTokens > 0 ? { totalTokens } : {}),
       tps: speed.tps,
     });
   }

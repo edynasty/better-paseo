@@ -236,7 +236,14 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
         completedAt?: unknown;
         duration?: unknown;
         ttft?: unknown;
-        usage?: { output?: unknown; reasoningTokens?: unknown };
+        usage?: {
+          input?: unknown;
+          output?: unknown;
+          cacheRead?: unknown;
+          cacheWrite?: unknown;
+          totalTokens?: unknown;
+          reasoningTokens?: unknown;
+        };
         toolCallId?: unknown;
         toolName?: unknown;
         content?: unknown;
@@ -273,6 +280,12 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
       const streamingMs =
         wallDur != null && ttftMs != null && wallDur > ttftMs ? Math.max(1, wallDur - ttftMs) : null;
       const outputTokens = nonNegNum(msg.usage?.output) ?? 0;
+      const totalTokens =
+        nonNegNum(msg.usage?.totalTokens) ??
+        (nonNegNum(msg.usage?.input) ?? 0) +
+          (nonNegNum(msg.usage?.cacheRead) ?? 0) +
+          (nonNegNum(msg.usage?.cacheWrite) ?? 0) +
+          outputTokens;
       const speed = resolveStepTps({
         outputTokens,
         ttftMs,
@@ -305,7 +318,7 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
         }
       }
 
-      if ((resolvedDur > 0 || speed.tps != null) && (thinkingTexts.length > 0 || outputTokens > 0)) {
+      if ((resolvedDur > 0 || speed.tps != null || totalTokens > 0) && (thinkingTexts.length > 0 || outputTokens > 0 || totalTokens > 0)) {
         if (thinkingTexts.length > 0) {
           for (const thought of thinkingTexts) {
             reasoning.push({
@@ -317,6 +330,7 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
               ttftMs,
               streamingMs,
               outputTokens,
+              ...(totalTokens > 0 ? { totalTokens } : {}),
               tps: speed.tps,
             });
           }
@@ -330,6 +344,7 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
             ttftMs,
             streamingMs,
             outputTokens,
+            ...(totalTokens > 0 ? { totalTokens } : {}),
             tps: speed.tps,
           });
         }
@@ -451,6 +466,7 @@ export function parseDevinStepTelemetry(
     ttftMs: number | null;
     streamingMs: number | null;
     outputTokens: number;
+    totalTokens: number;
     tps: number | null;
   }
 
@@ -474,7 +490,11 @@ export function parseDevinStepTelemetry(
         metrics?: {
           ttft_ms?: number | null;
           total_time_ms?: number | null;
+          input_tokens?: number | null;
           output_tokens?: number | null;
+          cache_read_tokens?: number | null;
+          cache_creation_tokens?: number | null;
+          context_input_tokens?: number | null;
           tokens_per_sec?: number | null;
         } | null;
         extensions?: Record<string, unknown>;
@@ -515,6 +535,12 @@ export function parseDevinStepTelemetry(
       const streamingMs =
         wallDur != null && ttftMs != null && wallDur > ttftMs ? Math.max(1, wallDur - ttftMs) : null;
       const outputTokens = nonNegNum(metrics?.output_tokens) ?? nonNegNum(meta?.num_tokens) ?? 0;
+      const contextIn =
+        nonNegNum(metrics?.context_input_tokens) ??
+        (nonNegNum(metrics?.input_tokens) ?? 0) +
+          (nonNegNum(metrics?.cache_read_tokens) ?? 0) +
+          (nonNegNum(metrics?.cache_creation_tokens) ?? 0);
+      const totalTokens = contextIn + outputTokens;
 
       const directTps = positiveNum(metrics?.tokens_per_sec);
       const computed = resolveStepTps({
@@ -526,7 +552,7 @@ export function parseDevinStepTelemetry(
       const tps = directTps ?? computed.tps;
       const durationMs = computed.durationMs ?? wallDur ?? 0;
 
-      if (durationMs <= 0 && tps == null) continue;
+      if (durationMs <= 0 && tps == null && totalTokens <= 0) continue;
       const resolvedCreated = startedMs ?? (finishedMs > 0 ? finishedMs - durationMs : 0);
       const resolvedFinished = finishedMs > 0 ? finishedMs : resolvedCreated + durationMs;
 
@@ -536,6 +562,7 @@ export function parseDevinStepTelemetry(
         !existing ||
         (!existing.thoughtKey && thoughtKey) ||
         (existing.tps == null && tps != null) ||
+        totalTokens > existing.totalTokens ||
         durationMs > existing.durationMs
       ) {
         assistantByMsgId.set(msgId, {
@@ -548,6 +575,7 @@ export function parseDevinStepTelemetry(
           ttftMs: ttftMs ?? existing?.ttftMs ?? null,
           streamingMs: streamingMs ?? existing?.streamingMs ?? null,
           outputTokens: Math.max(outputTokens, existing?.outputTokens ?? 0),
+          totalTokens: Math.max(totalTokens, existing?.totalTokens ?? 0),
           tps: tps ?? existing?.tps ?? null,
         });
       }
@@ -611,6 +639,7 @@ export function parseDevinStepTelemetry(
       ttftMs: entry.ttftMs,
       streamingMs: entry.streamingMs,
       outputTokens: entry.outputTokens,
+      ...(entry.totalTokens > 0 ? { totalTokens: entry.totalTokens } : {}),
       tps: entry.tps,
     }));
 
@@ -687,6 +716,7 @@ export interface CodexThreadItemRow {
 interface CodexTokenSample {
   atMs: number;
   outputTokens: number;
+  totalTokens: number;
 }
 
 function codexItemFamily(itemType: string): string {
@@ -741,11 +771,21 @@ export function parseCodexRolloutTelemetry(jsonlText: string): {
 
     if (entry.type === "event_msg" && pType === "token_count" && ts != null) {
       const info = payload.info as
-        | { last_token_usage?: { output_tokens?: unknown; reasoning_output_tokens?: unknown } }
+        | {
+            last_token_usage?: {
+              input_tokens?: unknown;
+              output_tokens?: unknown;
+              total_tokens?: unknown;
+              reasoning_output_tokens?: unknown;
+            };
+          }
         | null
         | undefined;
       const out = nonNegNum(info?.last_token_usage?.output_tokens) ?? 0;
-      if (out > 0) tokens.push({ atMs: ts, outputTokens: out });
+      const total =
+        nonNegNum(info?.last_token_usage?.total_tokens) ??
+        (nonNegNum(info?.last_token_usage?.input_tokens) ?? 0) + out;
+      if (out > 0 || total > 0) tokens.push({ atMs: ts, outputTokens: out, totalTokens: total });
       continue;
     }
 
@@ -828,6 +868,7 @@ function attachCodexTokens(reasoning: ReasoningStepMetric[], tokens: readonly Co
     const candidate = tokens[cursor];
     if (candidate && candidate.atMs <= item.finishedMs + 10_000) {
       item.outputTokens = candidate.outputTokens;
+      if (candidate.totalTokens > 0) item.totalTokens = candidate.totalTokens;
       const speed = resolveStepTps({
         outputTokens: candidate.outputTokens,
         durationMs: item.durationMs,
@@ -1036,6 +1077,7 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
     lastLineMs: number;
     thinkingTexts: string[];
     outputTokens: number;
+    totalTokens: number;
   }
 
   const assistantGroups = new Map<string, ClaudeAssistantGroup>();
@@ -1056,7 +1098,12 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
         id?: string;
         role?: string;
         model?: string;
-        usage?: { output_tokens?: unknown };
+        usage?: {
+          input_tokens?: unknown;
+          output_tokens?: unknown;
+          cache_creation_input_tokens?: unknown;
+          cache_read_input_tokens?: unknown;
+        };
         content?: unknown;
       };
     };
@@ -1081,6 +1128,7 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
           lastLineMs: ts,
           thinkingTexts: [],
           outputTokens: 0,
+          totalTokens: 0,
         };
         assistantGroups.set(msgId, group);
       } else {
@@ -1088,8 +1136,17 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
         if (ts > group.lastLineMs) group.lastLineMs = ts;
       }
 
-      const out = nonNegNum(entry.message.usage?.output_tokens);
+      const usage = entry.message.usage;
+      const out = nonNegNum(usage?.output_tokens);
       if (out != null && out > group.outputTokens) group.outputTokens = out;
+      if (usage) {
+        const total =
+          (nonNegNum(usage.input_tokens) ?? 0) +
+          (nonNegNum(usage.cache_creation_input_tokens) ?? 0) +
+          (nonNegNum(usage.cache_read_input_tokens) ?? 0) +
+          (out ?? 0);
+        if (total > group.totalTokens) group.totalTokens = total;
+      }
 
       const blocks = Array.isArray(entry.message.content) ? entry.message.content : [];
       for (const block of blocks) {
@@ -1184,6 +1241,7 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
         ttftMs,
         streamingMs: spanMs,
         outputTokens: group.outputTokens,
+        ...(group.totalTokens > 0 ? { totalTokens: group.totalTokens } : {}),
         tps: speed.tps,
       });
     }
@@ -1251,17 +1309,30 @@ export function parseOpenCodeStepTelemetry(
   messages: readonly OpenCodeMessageRow[],
   parts: readonly OpenCodePartRow[],
 ): StepTelemetryResponse {
-  const msgStats = new Map<string, { outputTokens: number; createdMs: number; updatedMs: number }>();
+  const msgStats = new Map<string, { outputTokens: number; totalTokens: number; createdMs: number; updatedMs: number }>();
   for (const row of messages) {
     try {
       const data = JSON.parse(row.data) as {
         role?: string;
-        tokens?: { output?: unknown; reasoning?: unknown };
+        tokens?: {
+          total?: unknown;
+          input?: unknown;
+          output?: unknown;
+          reasoning?: unknown;
+          cache?: { read?: unknown; write?: unknown };
+        };
       };
       if (data.role !== "assistant") continue;
       const out = (nonNegNum(data.tokens?.output) ?? 0) + (nonNegNum(data.tokens?.reasoning) ?? 0);
+      const total =
+        nonNegNum(data.tokens?.total) ??
+        (nonNegNum(data.tokens?.input) ?? 0) +
+          (nonNegNum(data.tokens?.cache?.read) ?? 0) +
+          (nonNegNum(data.tokens?.cache?.write) ?? 0) +
+          out;
       msgStats.set(row.id, {
         outputTokens: out,
+        totalTokens: total,
         createdMs: parseTs(row.time_created) ?? 0,
         updatedMs: parseTs(row.time_updated) ?? 0,
       });
@@ -1305,12 +1376,13 @@ export function parseOpenCodeStepTelemetry(
           : null;
       const durationMs = partDur > 0 ? partDur : msgDur;
       const outputTokens = msg?.outputTokens ?? 0;
+      const totalTokens = msg?.totalTokens ?? outputTokens;
       const speed = resolveStepTps({
         outputTokens,
         ttftMs,
         durationMs: msgDur > 0 ? msgDur : durationMs > 0 ? durationMs : null,
       });
-      if (durationMs <= 0 && speed.tps == null) continue;
+      if (durationMs <= 0 && speed.tps == null && totalTokens <= 0) continue;
       reasoning.push({
         stepIndex: idx++,
         thoughtKey: normalizeThoughtKey(data.text ?? ""),
@@ -1320,6 +1392,7 @@ export function parseOpenCodeStepTelemetry(
         ttftMs,
         streamingMs: null,
         outputTokens,
+        ...(totalTokens > 0 ? { totalTokens } : {}),
         tps: speed.tps,
       });
       continue;

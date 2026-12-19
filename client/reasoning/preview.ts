@@ -11,7 +11,7 @@
  * Pure, so the table is unit tested; the header component only draws it.
  */
 import type { ReasoningSegmentation } from "./segment";
-import { formatTps, formatTtft } from "../../shared/step-telemetry-rpc";
+import { formatTokens, formatTps, formatTtft } from "../../shared/step-telemetry-rpc";
 
 export interface ReasoningHeaderText {
   verb: "Thinking" | "Thought";
@@ -129,10 +129,12 @@ export function reasoningHeaderText(
   durationMs: number | null,
   tps: number | null = null,
   ttftMs: number | null = null,
+  totalTokens: number | null = null,
 ): ReasoningHeaderText {
   const duration = formatDuration(durationMs);
   const ttftLabel = formatTtft(ttftMs);
   const tpsLabel = formatTps(tps);
+  const tokensLabel = formatTokens(totalTokens);
   if (streaming) {
     if (segmentation.kind === "sections") {
       const sections = segmentation.sections;
@@ -149,10 +151,18 @@ export function reasoningHeaderText(
     }
     return { verb: "Thinking", preview: lastCompleteSentence(segmentation.body), meta: [] };
   }
-  const telemetry = [duration, ttftLabel, tpsLabel].filter((part): part is string => Boolean(part)).join(" | ");
+  const telemetry = [duration, ttftLabel, tpsLabel, tokensLabel]
+    .filter((part): part is string => Boolean(part))
+    .join(" | ");
   if (segmentation.kind === "sections") {
     const steps = segmentation.steps;
-    const meta = [`${steps} ${steps === 1 ? "step" : "steps"}`];
+    if (steps === 1) {
+      const title = segmentation.sections.find((section) => section.title)?.title ?? "";
+      const meta: string[] = [];
+      if (telemetry) meta.push(telemetry);
+      return { verb: "Thought", preview: title ? clip(plainInline(title)) : "", meta };
+    }
+    const meta = [`${steps} steps`];
     if (telemetry) meta.push(telemetry);
     return { verb: "Thought", preview: "", meta };
   }

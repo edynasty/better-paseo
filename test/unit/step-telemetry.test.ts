@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import {
+  formatTokens,
   formatTps,
   formatTtft,
   normalizeThoughtKey,
@@ -57,7 +58,7 @@ describe("shared step telemetry helpers", () => {
     expect(normalizeToolFamily("mcp_github_get_issue")).toBe("mcp");
   });
 
-  it("formats TPS and TTFT values compactly and keeps TTFT in English", () => {
+  it("formats TPS, TTFT, and total tokens compactly in English", () => {
     expect(formatTps(null)).toBeNull();
     expect(formatTps(0)).toBeNull();
     expect(formatTps(194.6)).toBe("195/s");
@@ -67,6 +68,12 @@ describe("shared step telemetry helpers", () => {
     expect(formatTtft(420)).toBe("TTFT 420ms");
     expect(formatTtft(4210)).toBe("TTFT 4.2s");
     expect(formatTtft(65_000)).toBe("TTFT 1m 05s");
+    expect(formatTokens(null)).toBeNull();
+    expect(formatTokens(0)).toBeNull();
+    expect(formatTokens(850)).toBe("850 tok");
+    expect(formatTokens(42_340)).toBe("42.3K tok");
+    expect(formatTokens(128_400)).toBe("128K tok");
+    expect(formatTokens(1_250_000)).toBe("1.25M tok");
     expect(toolbarLabel("TTFT 4.2s", "zh")).toBe("TTFT 4.2s");
     expect(toolbarLabel("TTFT 4.2s", "en")).toBe("TTFT 4.2s");
   });
@@ -173,6 +180,7 @@ describe("client step telemetry matching and rendering", () => {
         ttftMs: 2_000,
         streamingMs: 2_000,
         outputTokens: 320,
+        totalTokens: 24_500,
         tps: 160,
       },
       {
@@ -184,6 +192,7 @@ describe("client step telemetry matching and rendering", () => {
         ttftMs: 4_000,
         streamingMs: 4_000,
         outputTokens: 800,
+        totalTokens: 51_200,
         tps: 200,
       },
     ],
@@ -214,11 +223,13 @@ describe("client step telemetry matching and rendering", () => {
       durationMs: 4_000,
       ttftMs: 2_000,
       tps: 160,
+      totalTokens: 24_500,
     });
     expect(matchReasoningTelemetry(snapshot, "Inspecting the timeline code.", 57_000)).toEqual({
       durationMs: 8_000,
       ttftMs: 4_000,
       tps: 200,
+      totalTokens: 51_200,
     });
   });
 
@@ -245,14 +256,21 @@ describe("client step telemetry matching and rendering", () => {
     expect(observedToolDurationMs("agent:call-1")).toBe(1_450);
   });
 
-  it("renders duration, TTFT, and TPS separated by | in reasoning header meta", () => {
+  it("renders duration, TTFT, TPS, and total tokens separated by | in reasoning header meta", () => {
     const prose = segmentReasoning("Checking the timeline renderer.");
-    expect(reasoningHeaderText(prose, false, 12_300, 194.2, 4_210)).toEqual({
+    expect(reasoningHeaderText(prose, false, 12_300, 194.2, 4_210, 42_340)).toEqual({
       verb: "Thought",
       preview: "Checking the timeline renderer.",
-      meta: ["12s | TTFT 4.2s | 194/s"],
+      meta: ["12s | TTFT 4.2s | 194/s | 42.3K tok"],
     });
-    expect(reasoningHeaderText(prose, true, 12_300, 194.2, 4_210).meta).toEqual([]);
+    expect(reasoningHeaderText(prose, true, 12_300, 194.2, 4_210, 42_340).meta).toEqual([]);
+
+    const singleSection = segmentReasoning("**Inspecting telemetry**\n\nChecking files.");
+    expect(reasoningHeaderText(singleSection, false, 7_732, 191.5, 6_249, 26_143)).toEqual({
+      verb: "Thought",
+      preview: "Inspecting telemetry",
+      meta: ["8s | TTFT 6.2s | 192/s | 26.1K tok"],
+    });
   });
 
   it("renders duration in Read tool summary meta when present", () => {
