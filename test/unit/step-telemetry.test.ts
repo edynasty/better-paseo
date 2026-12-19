@@ -57,7 +57,7 @@ describe("shared step telemetry helpers", () => {
     expect(normalizeToolFamily("mcp_github_get_issue")).toBe("mcp");
   });
 
-  it("formats TPS and TTFT values compactly and translates TTFT to zh", () => {
+  it("formats TPS and TTFT values compactly and keeps TTFT in English", () => {
     expect(formatTps(null)).toBeNull();
     expect(formatTps(0)).toBeNull();
     expect(formatTps(194.6)).toBe("195/s");
@@ -67,7 +67,7 @@ describe("shared step telemetry helpers", () => {
     expect(formatTtft(420)).toBe("TTFT 420ms");
     expect(formatTtft(4210)).toBe("TTFT 4.2s");
     expect(formatTtft(65_000)).toBe("TTFT 1m 05s");
-    expect(toolbarLabel("TTFT 4.2s", "zh")).toBe("首字 4.2s");
+    expect(toolbarLabel("TTFT 4.2s", "zh")).toBe("TTFT 4.2s");
     expect(toolbarLabel("TTFT 4.2s", "en")).toBe("TTFT 4.2s");
   });
 });
@@ -245,12 +245,12 @@ describe("client step telemetry matching and rendering", () => {
     expect(observedToolDurationMs("agent:call-1")).toBe(1_450);
   });
 
-  it("renders duration, TTFT, and TPS in reasoning header meta", () => {
+  it("renders duration, TTFT, and TPS separated by | in reasoning header meta", () => {
     const prose = segmentReasoning("Checking the timeline renderer.");
     expect(reasoningHeaderText(prose, false, 12_300, 194.2, 4_210)).toEqual({
       verb: "Thought",
       preview: "Checking the timeline renderer.",
-      meta: ["12s", "TTFT 4.2s", "194/s"],
+      meta: ["12s | TTFT 4.2s | 194/s"],
     });
     expect(reasoningHeaderText(prose, true, 12_300, 194.2, 4_210).meta).toEqual([]);
   });

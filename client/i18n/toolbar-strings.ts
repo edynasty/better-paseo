@@ -266,8 +266,6 @@ export function toolbarLabel(label: string, preference: SettingsLanguagePreferen
   if (tokens) return `压缩前 ${tokens[1]} tokens`;
   const wakeup = /^Wake up in (\d+(?:s|m|h)(?: \d+m)?)$/.exec(label);
   if (wakeup) return `${wakeup[1]} 后唤醒`;
-  const ttft = /^TTFT (.+)$/.exec(label);
-  if (ttft) return `首字 ${ttft[1]}`;
   return ZH[label] ?? label;
 }
 

@@ -149,18 +149,15 @@ export function reasoningHeaderText(
     }
     return { verb: "Thinking", preview: lastCompleteSentence(segmentation.body), meta: [] };
   }
+  const telemetry = [duration, ttftLabel, tpsLabel].filter((part): part is string => Boolean(part)).join(" | ");
   if (segmentation.kind === "sections") {
     const steps = segmentation.steps;
     const meta = [`${steps} ${steps === 1 ? "step" : "steps"}`];
-    if (duration) meta.push(duration);
-    if (ttftLabel) meta.push(ttftLabel);
-    if (tpsLabel) meta.push(tpsLabel);
+    if (telemetry) meta.push(telemetry);
     return { verb: "Thought", preview: "", meta };
   }
   const meta: string[] = [];
-  if (duration) meta.push(duration);
-  if (ttftLabel) meta.push(ttftLabel);
-  if (tpsLabel) meta.push(tpsLabel);
+  if (telemetry) meta.push(telemetry);
   return {
     verb: "Thought",
     preview: firstSentence(segmentation.body),
