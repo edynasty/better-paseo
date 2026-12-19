@@ -302,8 +302,10 @@ export interface ReasoningCardProps {
   segmentation: ReasoningSegmentation;
   /** Whether the model is still thinking. */
   streaming: boolean;
-  /** Observed duration; null when this client did not watch the stream. */
+  /** Observed or telemetry duration; null when unavailable. */
   durationMs: number | null;
+  /** Output throughput in tokens/sec from step telemetry, when available. */
+  tps?: number | null;
   expanded: boolean;
   onToggle(): void;
   tokens: ExtendedThemeTokens;
@@ -360,21 +362,21 @@ function ReasoningPreviewContent({ text, streaming, tokens, translation, inline 
   </>;
 }
 
-function ReasoningCardContent({ timelineCard = false, segmentation: originalSegmentation, streaming, durationMs, expanded: expandedProp, onToggle, tokens, compact = false, storeKey, copyText, translation, inline }: ReasoningCardProps & { inline?: InlineTranslationState }) {
+function ReasoningCardContent({ timelineCard = false, segmentation: originalSegmentation, streaming, durationMs, tps = null, expanded: expandedProp, onToggle, tokens, compact = false, storeKey, copyText, translation, inline }: ReasoningCardProps & { inline?: InlineTranslationState }) {
   const translationSettings = useTranslationSettingsState();
   const showTranslate = Boolean(translation && inline) && (translationSettings.status !== "ready" || translationSettings.values.enabled);
   const translated = inlineTranslationText(inline);
   const translationStreaming = inlineTranslationStreaming(inline);
   const segmentation = useMemo(() => translated === null ? originalSegmentation : segmentReasoning(translated), [originalSegmentation, translated]);
-  const label = reasoningHeaderText(segmentation, streaming, durationMs);
+  const label = reasoningHeaderText(segmentation, streaming, durationMs, tps);
   const { language } = useEnhancerPreferences();
   // A finished one-sentence thought is all on the row already: nothing to open.
   const budget = compact ? DISCLOSURE_HEADER.targetBudget.compact : DISCLOSURE_HEADER.targetBudget.desktop;
   const inert =
     !streaming &&
     originalSegmentation.kind === "prose" &&
-    plainInline(originalSegmentation.body) === reasoningHeaderText(originalSegmentation, streaming, durationMs).preview &&
-    fitsRow(reasoningHeaderText(originalSegmentation, streaming, durationMs).preview, budget);
+    plainInline(originalSegmentation.body) === reasoningHeaderText(originalSegmentation, streaming, durationMs, tps).preview &&
+    fitsRow(reasoningHeaderText(originalSegmentation, streaming, durationMs, tps).preview, budget);
   const expanded = expandedProp && !inert;
   // Owned here, not by the row: an opened card moves the row into `StickyCard`.
   const scrollAnchor = useScrollAnchor(expanded);

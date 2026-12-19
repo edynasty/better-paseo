@@ -301,6 +301,7 @@ function summarizeKind(view: ToolCallView): ToolSummary {
   const questions = readUserQuestions(view)?.questions;
   if (questions) {
     if (questions.length > 1) meta.push(plural(questions.length, "question"));
+    pushDuration(meta, view);
     return { verb: "Ask", target: clip(firstLine(questions[0]?.question), TARGET_MAX), meta, tone };
   }
 
@@ -310,6 +311,7 @@ function summarizeKind(view: ToolCallView): ToolSummary {
     const done = steps.filter((step) => step.status === "completed").length;
     const current = steps.find((step) => step.status === "in_progress");
     meta.unshift(`${done}/${steps.length}`);
+    pushDuration(meta, view);
     return { verb: "Update steps", target: current ? clip(current.title, TARGET_MAX) : undefined, meta, tone, translateVerb: true };
   }
 
@@ -317,11 +319,13 @@ function summarizeKind(view: ToolCallView): ToolSummary {
     case "read": {
       const range = lineRangeLabel(view.offset, view.limit) ?? view.lineRange;
       if (range) meta.push(range);
+      pushDuration(meta, view);
       return path("Read", view, meta, tone);
     }
     case "write": {
       const lines = countLines(view.code);
       if (lines > 0) meta.push(plural(lines, "line"));
+      pushDuration(meta, view);
       return path("Write", view, meta, tone);
     }
     case "edit": {
@@ -329,6 +333,7 @@ function summarizeKind(view: ToolCallView): ToolSummary {
         const { added, removed } = countDiff(view.diff, !view.diffFromText);
         meta.push(`+${added} −${removed}`);
       }
+      pushDuration(meta, view);
       return path("Edit", view, meta, tone);
     }
     case "bash":
@@ -432,6 +437,7 @@ function summarizeKind(view: ToolCallView): ToolSummary {
     }
     case "hub": {
       const op = view.input && typeof view.input === "object" ? (view.input as Record<string, unknown>).op : undefined;
+      pushDuration(meta, view);
       return {
         verb: "Hub",
         target: typeof op === "string" && op ? op : view.title.replace(/^Hub:\s*/, "") || undefined,
@@ -440,6 +446,7 @@ function summarizeKind(view: ToolCallView): ToolSummary {
       };
     }
     case "github":
+      pushDuration(meta, view);
       return {
         verb: "GitHub",
         target: clip(
@@ -450,6 +457,7 @@ function summarizeKind(view: ToolCallView): ToolSummary {
         tone,
       };
     case "thinking":
+      pushDuration(meta, view);
       return {
         verb: "Thinking",
         target: clip(firstLine(view.thinking?.text ?? view.code ?? view.output), TARGET_MAX),
@@ -461,6 +469,7 @@ function summarizeKind(view: ToolCallView): ToolSummary {
       if (view.planOutcome) meta.push(view.planOutcome);
       return { verb: "Plan", target: clip(firstLine(stripHeading(view.text)), TARGET_MAX), meta, tone };
     case "plain_text":
+      pushDuration(meta, view);
       return {
         verb: clip(view.label, VERB_MAX) ?? (capitalize(view.name ?? "") || "Text"),
         target: clip(firstLine(view.text), TARGET_MAX),
@@ -470,11 +479,13 @@ function summarizeKind(view: ToolCallView): ToolSummary {
     case "activity": {
       const activity = view.activity;
       if (!activity) return { verb: clip(view.name, VERB_MAX) ?? "Tool", meta, tone };
+      const activityMeta = [...meta, ...activity.meta];
+      pushDuration(activityMeta, view);
       return {
         verb: clip(activity.verb, VERB_MAX) ?? "Tool",
         target: clip(activity.targetIsPath ? activity.target : firstLine(activity.target), TARGET_MAX),
         ...(activity.targetIsPath && activity.target ? { targetIsPath: true } : {}),
-        meta: [...meta, ...activity.meta],
+        meta: activityMeta,
         tone: activity.failed ? "danger" : tone,
         ...(activity.success && settled ? { iconTone: "success" as const } : {}),
       };
@@ -496,6 +507,7 @@ function summarizeKind(view: ToolCallView): ToolSummary {
       const agent = view.subAgent;
       const actions = agent?.actions?.length ?? 0;
       if (actions > 0) meta.push(plural(actions, "action"));
+      pushDuration(meta, view);
       return {
         verb: clip(agent?.subAgentType ? capitalize(agent.subAgentType) : "Agent", VERB_MAX) ?? "Agent",
         target: clip(firstLine(agent?.description), TARGET_MAX),

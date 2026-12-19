@@ -14,6 +14,8 @@ import { ReasoningCard } from "./components/reasoning-trace";
 import { createReasoningSegmenter } from "./reasoning/segment";
 import { useReasoningKey } from "./reasoning/key";
 import { observeReasoning, observedDurationMs } from "./reasoning/observed";
+import { observeToolCall, observedToolDurationMs } from "./tools/observed";
+import { useReasoningStepTelemetry, useToolStepTelemetry } from "./state/step-telemetry";
 import { useDisclosure } from "./state/disclosure-store";
 import { TaskList, TaskListPanel, useTaskListPanel } from "./components/task-list";
 import { TaskActivityRow } from "./components/task-activity-row";
@@ -219,6 +221,20 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
     arrivalRef.current = { agentId, callId: data.callId, at: timestamp.getTime() };
   }
   const at = arrivalRef.current.at;
+  const toolRunning = data.status === "running";
+  const observedToolKey = data.callId ? `${agentId}:${data.callId}` : null;
+  observeToolCall(observedToolKey, toolRunning, timestamp.getTime());
+  const telemetryToolDurationMs = useToolStepTelemetry(agentId, view, timestamp.getTime(), toolRunning);
+  const resolvedToolDurationMs =
+    view.durationMs ??
+    (toolRunning ? undefined : telemetryToolDurationMs ?? observedToolDurationMs(observedToolKey) ?? undefined);
+  const enrichedView = useMemo(
+    () =>
+      resolvedToolDurationMs !== undefined && view.durationMs === undefined
+        ? { ...view, durationMs: resolvedToolDurationMs }
+        : view,
+    [view, resolvedToolDurationMs],
+  );
   const itemKey = `tool:${data.callId ?? view.title}:${at}`;
   const isTail = useTimelineTailSlot(agentId, itemKey, null, at, false);
   // The gap does not follow the tail: a call with a thought below it kept
@@ -320,7 +336,7 @@ function LiveToolCallRendererBody(props: PluginTimelineItemProps<LiveToolCallPay
             <SelectionTranslationScope agentId={agentId} kind="tool_output" streaming={false}>
               <ToolCallout
                 timelineCard
-                data={view}
+                data={enrichedView}
                 previewKey={`${disclosureKey}:preview`}
                 groupCalls={group.length > 1 ? group : undefined}
                 tokens={tokens}
@@ -390,9 +406,11 @@ function LiveReasoningRendererBody({
     [segmenter, revealed, streaming],
   );
 
-  // Duration only from what this client saw stream (see reasoning/observed.ts).
+  // Duration from step telemetry when available (survives reload), falling back to live observed duration.
   observeReasoning(storeKey, streaming, timestamp.getTime());
-  const durationMs = streaming ? null : observedDurationMs(storeKey);
+  const reasoningTelemetry = useReasoningStepTelemetry(agentId, text, timestamp.getTime(), streaming);
+  const durationMs = streaming ? null : (reasoningTelemetry.durationMs ?? observedDurationMs(storeKey));
+  const tps = streaming ? null : reasoningTelemetry.tps;
   const hostSlotKey = useRef(`thought:${agentId}:${timestamp.getTime()}`).current;
   const tailKey = useTextItemTailKey(agentId, "thought", at, text);
   const isTail = useTimelineTailSlot(agentId, tailKey.key, tailKey.previous, at, false);
@@ -419,6 +437,7 @@ function LiveReasoningRendererBody({
           segmentation={segmentation}
           streaming={streaming}
           durationMs={durationMs}
+          tps={tps}
           expanded={expanded}
           onToggle={toggle}
           tokens={tokens}

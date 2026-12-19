@@ -40,6 +40,7 @@ import { writePerfDump } from "./server/perf-dump";
 import { registerTasksServer } from "./server/tasks/register";
 import { registerTimelineTranslation } from "./server/translation/service";
 import { registerTurnUsageServer } from "./server/turn-usage";
+import { registerStepTelemetryServer } from "./server/step-telemetry";
 import { launches } from "./server/open-path";
 import { createProjectRootsCache, findBesideCwd, findInWorkspace, type ProjectRootsProvider } from "./server/beside-path";
 import { EditorUnavailableError, installedEditors } from "./server/editor-target";
@@ -291,6 +292,7 @@ export default function contribute(hostContext: PluginServerContext) {
   registerTimelineTranslation(server);
   // Each turn's token usage, kept on disk for the turn details.
   registerTurnUsageServer(server);
+  registerStepTelemetryServer(server);
 
   server.handle(homeDirectoryRpc, () => ({ home: homedir() }));
   server.handle(installedEditorsRpc, async () => ({ apps: await installedEditors() }));
