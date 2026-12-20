@@ -32,6 +32,7 @@ import { PathContext, usePathContextValue } from "../ui/path-text";
 import { formatPath, shortenHome } from "../paths/format-path";
 import { useEnhancerPreferences } from "../preferences";
 import { useDisclosure } from "../state/disclosure-store";
+import { useToolStepTelemetry } from "../state/step-telemetry";
 import { useInputCapabilities } from "../ui/use-input-capabilities";
 import { resolveLanguage, type SettingsLanguage } from "../i18n/settings-strings";
 import { mcpIdentity } from "../tools/mcp-identity";
@@ -749,6 +750,15 @@ const WorkStepRow = memo(function WorkStepRow({ agentId, item, total, tokens, co
   agentId: string; item: ToolCallTimelineItem; total: number; tokens: ExtendedThemeTokens; compact: boolean;
 }) {
   const view = useMemo(() => viewOf(item), [item]);
+  const running = item.status === "running";
+  const telemetryDurationMs = useToolStepTelemetry(agentId, view, 0, running, item.callId);
+  const enrichedView = useMemo(
+    () =>
+      !running && view.durationMs === undefined && telemetryDurationMs !== null
+        ? { ...view, durationMs: telemetryDurationMs }
+        : view,
+    [view, running, telemetryDurationMs],
+  );
   // Outlives the body's remount: iOS mounts it again at each text size step.
   const [expanded, setExpanded] = useDisclosure(`${agentId}:work:${item.callId}:step`, false);
   // As wide as the whole list's numbers, so the column holds still across a group switch.
@@ -761,8 +771,8 @@ const WorkStepRow = memo(function WorkStepRow({ agentId, item, total, tokens, co
     lineHeight: compact ? DISCLOSURE_HEADER.height.compact : DISCLOSURE_HEADER.height.desktop,
     textAlign: desktopSide ? "left" : "right", paddingRight: space.sm, fontVariant: ["tabular-nums"],
   }} /> }), [width, item.callId, tokens, compact, desktopSide, numberSize]);
-  return <SelectionTranslationScope agentId={agentId} kind="tool_output" streaming={item.status === "running"}>
-    <ToolCallout data={view} previewKey={`${agentId}:work:${item.callId}:preview`} tokens={tokens} compact={compact} leading={leading}
+  return <SelectionTranslationScope agentId={agentId} kind="tool_output" streaming={running}>
+    <ToolCallout data={enrichedView} previewKey={`${agentId}:work:${item.callId}:preview`} tokens={tokens} compact={compact} leading={leading}
       expanded={expanded} onExpandedChange={setExpanded} />
   </SelectionTranslationScope>;
 });

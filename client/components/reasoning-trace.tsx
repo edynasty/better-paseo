@@ -32,7 +32,7 @@ import {
   type ReasoningSection,
   type ReasoningSegmentation,
 } from "../reasoning/segment";
-import { plainInline, reasoningHeaderText } from "../reasoning/preview";
+import { plainInline, reasoningHeaderText, splitCompactReasoningMeta } from "../reasoning/preview";
 import { toolbarLabel } from "../i18n/toolbar-strings";
 import { FoldedText } from "../tasks/cards/folded-text";
 import { resolveLanguage } from "../i18n/settings-strings";
@@ -374,6 +374,8 @@ function ReasoningCardContent({ timelineCard = false, segmentation: originalSegm
   const segmentation = useMemo(() => translated === null ? originalSegmentation : segmentReasoning(translated), [originalSegmentation, translated]);
   const label = reasoningHeaderText(segmentation, streaming, durationMs, tps, ttftMs, outputTokens);
   const { language } = useEnhancerPreferences();
+  const metaLabels = label.meta.map((part) => toolbarLabel(part, language));
+  const { meta: inlineMeta, subMeta } = splitCompactReasoningMeta(metaLabels, compact);
   // A finished one-sentence thought is all on the row already: nothing to open.
   const budget = compact ? DISCLOSURE_HEADER.targetBudget.compact : DISCLOSURE_HEADER.targetBudget.desktop;
   const inert =
@@ -438,7 +440,8 @@ function ReasoningCardContent({ timelineCard = false, segmentation: originalSegm
           </RowText>
         ) : undefined
       }
-      meta={label.meta.map((part) => toolbarLabel(part, language))}
+      meta={inlineMeta}
+      subMeta={subMeta.length > 0 ? subMeta : undefined}
       actionsActive={inlineTranslationLoading(inline)}
       actionsOnTouch={showTranslate}
       actions={<>

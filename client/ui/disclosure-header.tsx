@@ -197,6 +197,12 @@ export interface DisclosureHeaderProps {
    * one monospace Text, so a nested `Text` may colour one (`+4` in success).
    */
   meta?: ReadonlyArray<string | ReactNode>;
+  /**
+   * Secondary metadata rendered on a compact line directly below the header
+   * row, aligned with the verb text column. Used on narrow screens when full
+   * telemetry metrics would otherwise truncate beside the preview and actions.
+   */
+  subMeta?: ReadonlyArray<string | ReactNode>;
   /** A view before the meta Text that cannot be a span (a pressable path). */
   metaLead?: ReactNode;
   /** A view after the meta Text that cannot be a span (a status icon). */
@@ -313,6 +319,7 @@ export function DisclosureHeader({
   targetTruncation = "middle",
   count,
   meta,
+  subMeta,
   metaLead,
   metaTrail,
   actions,
@@ -404,8 +411,10 @@ export function DisclosureHeader({
   const showVerb = keepVerb || rowLabelStyle !== "icon" || !hasTarget;
   const showIcon = rowLabelStyle !== "label" || iconIsStatus;
   const block = tokens.typography.block;
+  const subMetaEntries = subMeta?.filter((entry) => entry !== null && entry !== undefined && entry !== "") ?? [];
+  const hasSubMeta = subMetaEntries.length > 0;
   const height = compact ? block.rowHeight.compact : block.rowHeight.desktop;
-  const slop = capabilities.touch && !cellPaddingY ? Math.max(0, (DISCLOSURE_HEADER.hit - height) / 2) : 0;
+  const slop = capabilities.touch && !cellPaddingY && !hasSubMeta ? Math.max(0, (DISCLOSURE_HEADER.hit - height) / 2) : 0;
   const targetType = block.target;
   const textSelect = inert && !detailsEnabled ? selectableTextStyle : unselectable;
 
@@ -552,6 +561,39 @@ export function DisclosureHeader({
       </Text>
     ) : null;
 
+  const subMetaText = hasSubMeta ? (
+    <View
+      testID="disclosure-sub-meta"
+      style={[
+        styles.subMetaRow,
+        leading ? { paddingLeft: leading.width + DISCLOSURE_HEADER.textColumn } : null,
+      ]}
+    >
+      <Text
+        selectable={false}
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={[
+          styles.subMetaText,
+          unselectable,
+          {
+            color: palette.meta,
+            fontFamily: metaFont === "ui" ? tokens.fontUi : tokens.fontMono,
+            fontSize: block.meta.size,
+            lineHeight: block.meta.lineHeight,
+          },
+        ]}
+      >
+        {subMetaEntries.map((entry, index) => (
+          <React.Fragment key={index}>
+            {index > 0 ? "  " : null}
+            {entry}
+          </React.Fragment>
+        ))}
+      </Text>
+    </View>
+  ) : null;
+
   // Web binds the whole row through its DOM ref, including nested actions.
   // Native pointers (iPad) arrive through the Pressable's hover.
   const pointerProps = Platform.OS === "web" ? {} : hoverProps;
@@ -562,6 +604,7 @@ export function DisclosureHeader({
       onPointerEnter={() => preview.hold(true)}
       onPointerLeave={() => { preview.hold(false); preview.enter(); }}
       style={[overlayActions ? styles.trailingActions : styles.inlineActions,
+        overlayActions && hasSubMeta && { bottom: undefined, height: height + cellPaddingY * 2 },
         // A card's inline actions still end at its edge, as the floating ones do.
         card && !overlayActions && { marginRight: -(leading ? cellInsets?.right ?? space.md : DISCLOSURE_HEADER.paddingX) },
         { opacity: showActions ? 1 : 0 }]}>
@@ -571,6 +614,53 @@ export function DisclosureHeader({
       <RowTooltips>{actions}</RowTooltips>
     </View>
   ) : null;
+
+  const mainLineContent = (
+    <>
+      {leading ? <View style={{ width: leading.width, marginRight: -DISCLOSURE_HEADER.gap }}>{leading.content}</View> : null}
+      <View style={styles.slot}>
+        {showChevron ? (
+          <Icon
+            // A panel-only row hints at the details panel, as "Open details" does.
+            name={expanded ? "ChevronDown" : detailsMarker ? "PanelRight" : "ChevronRight"}
+            size={DISCLOSURE_HEADER.chevron}
+            color={palette.icon}
+          />
+        ) : showIcon ? (
+          icon
+        ) : null}
+      </View>
+      {showVerb ? (
+        <Text
+          {...((inert ? selectionSurface : {}) as object)}
+          selectable={inert && !detailsEnabled} {...selectionColorProps()}
+          numberOfLines={1}
+          style={[
+            styles.verb,
+            fitVerb && styles.fitVerb,
+            textSelect,
+            {
+              color: verbColor ?? palette.target,
+              fontFamily: tokens.fontUi,
+              fontSize: block.label.size,
+              lineHeight: block.label.lineHeight,
+            },
+          ]}
+        >
+          {verb}{verbSuffix ? <Text style={styles.verbSuffix}>{verbSuffix}</Text> : null}
+        </Text>
+      ) : null}
+      {countedTarget}
+      {metaLead}
+      {metaText}
+      {metaTrail !== null && metaTrail !== undefined ? (
+        target === undefined && metaLead === undefined && metaText === null ? (
+          <View style={styles.pushRight}>{metaTrail}</View>
+        ) : metaTrail
+      ) : null}
+      {!floatActions ? rowActions : null}
+    </>
+  );
 
   const row = (
       <RowPaletteContext.Provider value={palette}>
@@ -607,57 +697,25 @@ export function DisclosureHeader({
                 hitSlop={slop > 0 ? { top: slop, bottom: slop } : undefined}
                 {...(pointerProps as object)}
                 style={({ pressed: pressedState }) => [
-                  styles.row,
+                  hasSubMeta ? styles.rowColumn : styles.row,
                   leading ? leadingInsets : styles.rowInsets,
                   card ? { marginHorizontal: 0 } : floatActions && { marginRight: 0 },
-                  { height: height + cellPaddingY * 2, borderRadius: cellPaddingY ? 0 : radiusV2.block },
+                  hasSubMeta
+                    ? { borderRadius: cellPaddingY ? 0 : radiusV2.block }
+                    : { height: height + cellPaddingY * 2, borderRadius: cellPaddingY ? 0 : radiusV2.block },
                   (pressedState || highlightRow) && { backgroundColor: tokens.row.hover },
                 ]}
               >
                 {detailsEnabled && hasMarker.current ? <CurrentMarker agentId={placement!.agentId} id={previewKey!} tokens={tokens} radius={radiusV2.block} /> : null}
                 {detailsMarker ? <CurrentMarker agentId={detailsMarker.agentId} id={detailsMarker.id} tokens={tokens} radius={radiusV2.block} /> : null}
-                {leading ? <View style={{ width: leading.width, marginRight: -DISCLOSURE_HEADER.gap }}>{leading.content}</View> : null}
-                <View style={styles.slot}>
-                  {showChevron ? (
-                    <Icon
-                      // A panel-only row hints at the details panel, as "Open details" does.
-                      name={expanded ? "ChevronDown" : detailsMarker ? "PanelRight" : "ChevronRight"}
-                      size={DISCLOSURE_HEADER.chevron}
-                      color={palette.icon}
-                    />
-                  ) : showIcon ? (
-                    icon
-                  ) : null}
-                </View>
-                {showVerb ? (
-                  <Text
-                    {...((inert ? selectionSurface : {}) as object)}
-                    selectable={inert && !detailsEnabled} {...selectionColorProps()}
-                    numberOfLines={1}
-                    style={[
-                      styles.verb,
-                      fitVerb && styles.fitVerb,
-                      textSelect,
-                      {
-                        color: verbColor ?? palette.target,
-                        fontFamily: tokens.fontUi,
-                        fontSize: block.label.size,
-                        lineHeight: block.label.lineHeight,
-                      },
-                    ]}
-                  >
-                    {verb}{verbSuffix ? <Text style={styles.verbSuffix}>{verbSuffix}</Text> : null}
-                  </Text>
-                ) : null}
-                {countedTarget}
-                {metaLead}
-                {metaText}
-                {metaTrail !== null && metaTrail !== undefined ? (
-                  target === undefined && metaLead === undefined && metaText === null ? (
-                    <View style={styles.pushRight}>{metaTrail}</View>
-                  ) : metaTrail
-                ) : null}
-                {!floatActions ? rowActions : null}
+                {hasSubMeta ? (
+                  <>
+                    <View style={[styles.row, { height: height + cellPaddingY * 2 }]}>
+                      {mainLineContent}
+                    </View>
+                    {subMetaText}
+                  </>
+                ) : mainLineContent}
                 {detailsEnabled && !inert ? (
                   <Pressable testID="details-chevron" accessibilityRole="button"
                     accessibilityLabel={toolbarLabel(expanded ? "Collapse in timeline" : "Expand in timeline", preferences.language)}
@@ -749,6 +807,22 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: DISCLOSURE_HEADER.gap,
+  },
+  rowColumn: {
+    flexDirection: "column",
+    alignItems: "stretch",
+  },
+  subMetaRow: {
+    paddingLeft: DISCLOSURE_HEADER.textColumn,
+    paddingBottom: space.xs + 1,
+    marginTop: -2,
+  },
+  subMetaText: {
+    includeFontPadding: false,
+    textAlignVertical: "center",
+    fontSize: TYPE.meta.size,
+    lineHeight: TYPE.meta.lineHeight,
+    fontVariant: ["tabular-nums"],
   },
   rowInsets: {
     paddingHorizontal: DISCLOSURE_HEADER.paddingX,

@@ -107,11 +107,14 @@ vi.mock("@getpaseo/plugin/client", async () => {
     usePaseo: () => ReactModule.useContext(HostContext)?.api ?? mocks.api,
     useRpc: (definition?: { name: string }) => {
       const rpc = ReactModule.useContext(HostContext)?.rpc ?? mocks.rpc;
-      return definition?.name === "file.home" ? readHome : rpc;
+      if (definition?.name === "file.home") return readHome;
+      if (definition?.name === "steps.telemetry") return readStepTelemetry;
+      return rpc;
     },
   };
 });
 const readHome = vi.hoisted(() => vi.fn(async () => ({ home: "/Users/me" })));
+const readStepTelemetry = vi.hoisted(() => vi.fn(async () => ({ available: false, reasoning: [], tools: [] })));
 vi.mock("@getpaseo/plugin/client/ui", async () => {
   const ReactModule = await import("react");
   return {

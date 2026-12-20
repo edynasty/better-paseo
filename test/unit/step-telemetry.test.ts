@@ -40,7 +40,7 @@ import {
   observedToolDurationMs,
   resetToolObservations,
 } from "../../client/tools/observed";
-import { reasoningHeaderText } from "../../client/reasoning/preview";
+import { reasoningHeaderText, splitCompactReasoningMeta } from "../../client/reasoning/preview";
 import { segmentReasoning } from "../../client/reasoning/segment";
 import { summarizeTool } from "../../client/tools/summarize";
 import { classifyTool } from "../../client/tools/classify";
@@ -665,5 +665,25 @@ describe("multi-provider step telemetry parsers", () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  it("moves multi-part reasoning telemetry to subMeta on compact (mobile) rows only", () => {
+    const telemetry = "25s | TTFT 2.1s | 105/s | 1.5K";
+    expect(splitCompactReasoningMeta([telemetry], false)).toEqual({
+      meta: [telemetry],
+      subMeta: [],
+    });
+    expect(splitCompactReasoningMeta([telemetry], true)).toEqual({
+      meta: [],
+      subMeta: [telemetry],
+    });
+    expect(splitCompactReasoningMeta(["3 步", telemetry], true)).toEqual({
+      meta: ["3 步"],
+      subMeta: [telemetry],
+    });
+    expect(splitCompactReasoningMeta(["8s"], true)).toEqual({
+      meta: ["8s"],
+      subMeta: [],
+    });
   });
 });

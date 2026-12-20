@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { usePaseo } from "@getpaseo/plugin/client";
 import { useRpc } from "../debug/use-rpc";
 import {
   normalizeThoughtKey,
@@ -16,6 +17,7 @@ interface AgentTelemetrySlot {
   data: StepTelemetryResponse | null;
   inFlight: boolean;
   dirty: boolean;
+  failures: number;
   lastFetchedAt: number;
   timer: ReturnType<typeof setTimeout> | null;
   listeners: Set<() => void>;
@@ -25,24 +27,41 @@ interface AgentTelemetrySlot {
 const EMPTY_RESPONSE: StepTelemetryResponse | null = null;
 const DEBOUNCE_MS = 650;
 const MIN_REFRESH_GAP_MS = 1_500;
+const ERROR_RETRY_BASE_MS = 1_500;
+const ERROR_RETRY_MAX_MS = 30_000;
+const MAX_ERROR_RETRIES = 5;
 const REASONING_TIME_WINDOW_MS = 25_000;
 const TOOL_TIME_WINDOW_MS = 30_000;
 
-const slots = new Map<string, AgentTelemetrySlot>();
+const DEFAULT_HOST_KEY = {};
+const hostStores = new WeakMap<object, Map<string, AgentTelemetrySlot>>();
+const allStores = new Set<Map<string, AgentTelemetrySlot>>();
 
-function getOrCreateSlot(agentId: string): AgentTelemetrySlot {
-  let slot = slots.get(agentId);
+function slotsFor(host: object | null | undefined): Map<string, AgentTelemetrySlot> {
+  const key = host && typeof host === "object" ? host : DEFAULT_HOST_KEY;
+  let store = hostStores.get(key);
+  if (!store) {
+    store = new Map<string, AgentTelemetrySlot>();
+    hostStores.set(key, store);
+    allStores.add(store);
+  }
+  return store;
+}
+
+function getOrCreateSlot(store: Map<string, AgentTelemetrySlot>, agentId: string): AgentTelemetrySlot {
+  let slot = store.get(agentId);
   if (!slot) {
     slot = {
       data: null,
       inFlight: false,
       dirty: false,
+      failures: 0,
       lastFetchedAt: 0,
       timer: null,
       listeners: new Set(),
       fetcher: null,
     };
-    slots.set(agentId, slot);
+    store.set(agentId, slot);
   }
   return slot;
 }
@@ -78,8 +97,8 @@ function sameTelemetry(a: StepTelemetryResponse | null, b: StepTelemetryResponse
   return true;
 }
 
-function runFetch(agentId: string): void {
-  const slot = slots.get(agentId);
+function runFetch(store: Map<string, AgentTelemetrySlot>, agentId: string): void {
+  const slot = store.get(agentId);
   if (!slot || !slot.fetcher) return;
   if (slot.data?.available === false) return;
   if (slot.inFlight) {
@@ -89,79 +108,113 @@ function runFetch(agentId: string): void {
   slot.inFlight = true;
   slot.dirty = false;
   const fetcher = slot.fetcher;
-  void fetcher({ agentId })
+  let failed = false;
+  void Promise.resolve()
+    .then(() => fetcher({ agentId }))
     .then((next) => {
       slot.lastFetchedAt = Date.now();
+      slot.failures = 0;
+      if (!next || typeof next !== "object") return;
       if (!sameTelemetry(slot.data, next)) {
         slot.data = next;
         publishSlot(slot);
       }
     })
     .catch(() => {
+      failed = true;
       slot.lastFetchedAt = Date.now();
+      slot.failures += 1;
     })
     .finally(() => {
       slot.inFlight = false;
       if (slot.dirty && slot.data?.available !== false) {
         slot.dirty = false;
-        scheduleRefresh(agentId);
+        scheduleRefresh(store, agentId);
+      } else if (failed && slot.listeners.size > 0 && slot.failures <= MAX_ERROR_RETRIES && slot.data?.available !== false) {
+        const retryDelay = Math.min(ERROR_RETRY_MAX_MS, ERROR_RETRY_BASE_MS * 2 ** (slot.failures - 1));
+        scheduleRefresh(store, agentId, false, retryDelay);
       }
     });
 }
 
-function scheduleRefresh(agentId: string, immediate = false): void {
-  const slot = slots.get(agentId);
+function scheduleRefresh(
+  store: Map<string, AgentTelemetrySlot>,
+  agentId: string,
+  immediate = false,
+  minDelayMs?: number,
+): void {
+  const slot = store.get(agentId);
   if (!slot || slot.data?.available === false) return;
   if (immediate && !slot.inFlight) {
     if (slot.timer) {
       clearTimeout(slot.timer);
       slot.timer = null;
     }
-    runFetch(agentId);
+    runFetch(store, agentId);
     return;
   }
   if (slot.timer) return;
   const elapsed = Date.now() - slot.lastFetchedAt;
-  const delay = Math.max(DEBOUNCE_MS, MIN_REFRESH_GAP_MS - elapsed);
+  const delay = minDelayMs ?? Math.max(DEBOUNCE_MS, MIN_REFRESH_GAP_MS - elapsed);
   slot.timer = setTimeout(() => {
     slot.timer = null;
-    runFetch(agentId);
+    runFetch(store, agentId);
   }, delay);
 }
 
 /** Triggers a debounced telemetry refresh after a streaming thought or tool settles. */
-export function notifyStepTelemetrySettled(agentId: string): void {
-  const slot = slots.get(agentId);
-  if (!slot || slot.data?.available === false) return;
-  scheduleRefresh(agentId, false);
+export function notifyStepTelemetrySettled(agentId: string, host?: object | null): void {
+  if (host) {
+    const store = slotsFor(host);
+    const slot = store.get(agentId);
+    if (!slot || slot.data?.available === false) return;
+    slot.failures = 0;
+    scheduleRefresh(store, agentId, false);
+    return;
+  }
+  for (const store of allStores) {
+    const slot = store.get(agentId);
+    if (!slot || slot.data?.available === false) continue;
+    slot.failures = 0;
+    scheduleRefresh(store, agentId, false);
+  }
 }
 
 export function resetStepTelemetryStore(): void {
-  for (const slot of slots.values()) {
-    if (slot.timer) clearTimeout(slot.timer);
+  for (const store of allStores) {
+    for (const slot of store.values()) {
+      if (slot.timer) clearTimeout(slot.timer);
+    }
+    store.clear();
   }
-  slots.clear();
+  allStores.clear();
 }
 
 function useAgentStepTelemetry(agentId: string): StepTelemetryResponse | null {
+  const host = usePaseo();
+  const store = useMemo(() => slotsFor(host), [host]);
   const fetchTelemetry = useRpc(stepTelemetryRpc);
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
-      const slot = getOrCreateSlot(agentId);
+      const slot = getOrCreateSlot(store, agentId);
+      const fetcherChanged = slot.fetcher !== fetchTelemetry;
       slot.fetcher = fetchTelemetry;
       slot.listeners.add(onStoreChange);
+      if (fetcherChanged && !slot.data) {
+        slot.failures = 0;
+      }
       if (!slot.data && !slot.inFlight) {
-        scheduleRefresh(agentId, true);
+        scheduleRefresh(store, agentId, true);
       }
       return () => {
         slot.listeners.delete(onStoreChange);
       };
     },
-    [agentId, fetchTelemetry],
+    [store, agentId, fetchTelemetry],
   );
   const getSnapshot = useCallback(
-    () => slots.get(agentId)?.data ?? EMPTY_RESPONSE,
-    [agentId],
+    () => store.get(agentId)?.data ?? EMPTY_RESPONSE,
+    [store, agentId],
   );
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
@@ -321,15 +374,16 @@ export function useReasoningStepTelemetry(
   timestampMs: number,
   streaming: boolean,
 ): { durationMs: number | null; ttftMs: number | null; tps: number | null; outputTokens: number | null } {
+  const host = usePaseo();
   const snapshot = useAgentStepTelemetry(agentId);
   const wasStreamingRef = useRef(streaming);
 
   useEffect(() => {
     if (wasStreamingRef.current && !streaming) {
-      notifyStepTelemetrySettled(agentId);
+      notifyStepTelemetrySettled(agentId, host);
     }
     wasStreamingRef.current = streaming;
-  }, [agentId, streaming]);
+  }, [agentId, host, streaming]);
 
   const result = useMemo(
     () =>
@@ -352,9 +406,9 @@ export function useReasoningStepTelemetry(
       !retriedRef.current
     ) {
       retriedRef.current = true;
-      notifyStepTelemetrySettled(agentId);
+      notifyStepTelemetrySettled(agentId, host);
     }
-  }, [agentId, streaming, snapshot?.available, result.durationMs, result.ttftMs, result.tps, result.outputTokens]);
+  }, [agentId, host, streaming, snapshot?.available, result.durationMs, result.ttftMs, result.tps, result.outputTokens]);
 
   return result;
 }
@@ -366,15 +420,16 @@ export function useToolStepTelemetry(
   running: boolean,
   callId?: string | null,
 ): number | null {
+  const host = usePaseo();
   const snapshot = useAgentStepTelemetry(agentId);
   const wasRunningRef = useRef(running);
 
   useEffect(() => {
     if (wasRunningRef.current && !running) {
-      notifyStepTelemetrySettled(agentId);
+      notifyStepTelemetrySettled(agentId, host);
     }
     wasRunningRef.current = running;
-  }, [agentId, running]);
+  }, [agentId, host, running]);
 
   const matched = useMemo(
     () => (running || view.durationMs !== undefined ? null : matchToolTelemetry(snapshot, view, timestampMs, callId)),
@@ -385,9 +440,9 @@ export function useToolStepTelemetry(
   useEffect(() => {
     if (!running && view.durationMs === undefined && snapshot?.available && matched === null && !retriedRef.current) {
       retriedRef.current = true;
-      notifyStepTelemetrySettled(agentId);
+      notifyStepTelemetrySettled(agentId, host);
     }
-  }, [agentId, running, view.durationMs, snapshot?.available, matched]);
+  }, [agentId, host, running, view.durationMs, snapshot?.available, matched]);
 
   return matched;
 }

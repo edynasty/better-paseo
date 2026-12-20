@@ -174,3 +174,22 @@ export function reasoningHeaderText(
     meta,
   };
 }
+
+/**
+ * On compact (phone) rows, move multi-part telemetry (`12s | TTFT 2.1s | ...`)
+ * onto a second line under the row title so it is never truncated by the 45%
+ * single-line meta cap or squeezed by inline touch actions.
+ */
+export function splitCompactReasoningMeta(
+  meta: readonly string[],
+  compact: boolean,
+): { meta: string[]; subMeta: string[] } {
+  if (!compact) return { meta: [...meta], subMeta: [] };
+  const inline: string[] = [];
+  const sub: string[] = [];
+  for (const part of meta) {
+    if (part.includes(" | ")) sub.push(part);
+    else inline.push(part);
+  }
+  return { meta: inline, subMeta: sub };
+}
