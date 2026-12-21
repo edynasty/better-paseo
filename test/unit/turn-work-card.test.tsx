@@ -7,11 +7,13 @@ import { measureHostTree } from "./helpers/yoga-host-layout";
 
 vi.mock("react-native", () => import("./helpers/rn-mock"));
 const translate = vi.hoisted(() => ({ rpc: (() => Promise.resolve(null)) as (...args: unknown[]) => Promise<unknown> }));
+const readStepTelemetry = vi.hoisted(() => vi.fn(async () => ({ available: false, reasoning: [], tools: [] })));
 const agentCwd = vi.hoisted(() => ({ cwd: undefined as string | undefined }));
 vi.mock("@getpaseo/plugin/client", () => ({
   useAgent: (_id: string, pick: (agent: { cwd?: string; workspaceId?: string }) => unknown) => agentCwd.cwd ? pick({ cwd: agentCwd.cwd }) : undefined,
   useWorkspace: () => undefined,
-  useRpc: () => translate.rpc, usePaseo: () => null, useSettings: () => ({ data: undefined, status: "loading" }) }));
+  useRpc: (definition?: { name: string }) => definition?.name === "steps.telemetry" ? readStepTelemetry : translate.rpc,
+  usePaseo: () => null, useSettings: () => ({ data: undefined, status: "loading" }) }));
 vi.mock("@getpaseo/plugin/client/ui", () => ({ Icon: "Icon", useToast: () => ({ show() {}, error() {} }) }));
 const caps = vi.hoisted(() => ({ hover: false }));
 vi.mock("../../client/ui/use-input-capabilities", () => ({ noteHover() {},
@@ -50,6 +52,7 @@ import { Dimensions, StyleSheet } from "react-native";
 import { DetailsShellContext, type DetailsShellValue } from "../../client/details/contracts";
 import { PreviewActionsContext, PreviewChromeContext } from "../../client/ui/hover-preview";
 import { resetDisclosureStore } from "../../client/state/disclosure-store";
+import { resetStepTelemetryStore } from "../../client/state/step-telemetry";
 import { resetWorkFilterStore } from "../../client/state/work-filter-store";
 import { SELECTION_SCOPE_ATTRIBUTES, SelectionTranslationContext } from "../../client/translation/selection";
 import { DetailsStickySourceContext, StickyStepContext, StickyStripeContext } from "../../client/details/sticky-step";
@@ -104,7 +107,7 @@ beforeEach(() => {
   act(() => { renderer = TestRenderer.create(<><Probe /><TurnWorkCard agentId="agent" at={10000} work={turn()} store={store} tokens={tokens} compact={false} /></>); });
 });
 afterEach(() => {
-  act(() => renderer.unmount()); detailsApi.close("agent"); resetDisclosureStore(); resetWorkFilterStore(); vi.restoreAllMocks();
+  act(() => renderer.unmount()); detailsApi.close("agent"); resetDisclosureStore(); resetStepTelemetryStore(); resetWorkFilterStore(); vi.restoreAllMocks();
   caps.hover = false; delete (globalThis as { __rnMockOS?: string }).__rnMockOS;
   translate.rpc = () => Promise.resolve(null); resetTranslationSettingsStoreForTests(); resetTranslationStoreForTests();
   agentCwd.cwd = undefined; resetTextFiles();

@@ -25,6 +25,8 @@ import {
   type ToolStepMetric,
 } from "../shared/step-telemetry-rpc";
 
+import { withWorkspaceApi } from "./tasks/provider-subagents";
+
 import {
   extractPersistenceIds,
   isSupportedTelemetryProvider,
@@ -826,7 +828,7 @@ export function registerStepTelemetryServer(server: PluginServerContext): void {
 
     const refreshIdentity = async (): Promise<AgentIdentity | undefined> => {
       try {
-        const refreshed = await paseo.agents.ref(lookupAgentId).refresh();
+        const refreshed = await withWorkspaceApi(paseo, (api) => api.agents.ref(lookupAgentId).refresh());
         const agent = refreshed?.agent as
           | { provider?: string; cwd?: string; createdAt?: string; persistence?: unknown }
           | undefined;
