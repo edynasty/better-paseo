@@ -10,6 +10,7 @@ import type { CodexToken } from "../codex";
 import type { RenderContext } from "./context";
 import { MarkdownProse } from "./prose";
 import { CodexFileGroup, CodexFollowups, CodexThreadNote, CodexWritingCard } from "./codex-cards";
+import { BROWSER_ROW_PADDING } from "./codex-metrics";
 import { timelineCardSurface } from "../../../ui/timeline-card";
 import { TimelineToolbarContext } from "../../../ui/toolbar-button";
 import { inlineTranslationText, InlineTranslateButtonWithTokens, InlineTranslationNoticeWithTokens, MarkdownCardTranslation, type InlineTranslationState } from "../../../translation/inline";
@@ -36,10 +37,15 @@ export function CodexBlock({ token, context, renderBody, renderTokens, open = fa
   const artifactLabel = artifact && zh ? ARTIFACT_KINDS_ZH[artifact] ?? artifact : artifact;
   const timeline = context.replyGutter !== undefined;
   const card = timeline ? timelineCardSurface(tokens) : { borderWidth: 1, borderColor: tokens.v2.border, borderRadius: 6, overflow: "hidden" as const };
-  if (token.kind === "browser") return <View testID="codex-browser" style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 3 }}>
-    <Icon name="Globe" size={16} color={tokens.foregroundMuted} />
-    <ProseText style={[muted, { flexShrink: 1 }]}>{zh ? "浏览器操作已结束" : "Browser operation ended"} · <ProseSpan style={textStyle}>{token.attrs.title}</ProseSpan></ProseText>
-  </View>;
+  if (token.kind === "browser") {
+    const title = token.attrs.title ?? "";
+    const label = zh ? "浏览器操作已结束" : "Browser operation ended";
+    return <View testID="codex-browser" accessibilityLabel={`${label}: ${title}`}
+      style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: BROWSER_ROW_PADDING }}>
+      <Icon name="AppWindow" size={15} color={tokens.foregroundMuted} />
+      <ProseText style={[muted, { flexShrink: 1 }]}>{title ? `${label} · ${title}` : label}</ProseText>
+    </View>;
+  }
   if (token.kind === "memory") return <View testID="codex-memory" style={{ gap: 8 }}>
     <Pressable accessibilityRole="button" accessibilityState={{ expanded }} onPress={() => setExpanded(!expanded)} style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 32 }}>
       <Icon name="History" size={15} color={tokens.foregroundMuted} />

@@ -12,6 +12,7 @@ export interface PathContextValue {
   home?: string;
   mode: PathDisplayMode;
   /** `file.reveal` with an absolute path; absent where the renderer has none. */
+  openSection?(path: string, anchor: string): void;
   reveal?(absolutePath: string, onMissing?: () => void): void;
   /**
    * The paths are another machine's (another host's task on the all-hosts
@@ -20,6 +21,8 @@ export interface PathContextValue {
    */
   foreign?: boolean;
   remoteHostId?: string;
+  /** The host whose plugin runtime drew these paths. */
+  hostId?: string;
 }
 
 const NO_ROOTS: PathContextValue = { roots: [], mode: "relative" };

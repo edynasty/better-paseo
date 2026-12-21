@@ -10,12 +10,14 @@ import type { RenderContext } from "./context";
 import { codeSurface } from "../../host-font-escape";
 import { decodeEntities, isPathLike, softBreaks } from "./text";
 import { inlineText } from "./inline-text";
-import { localPath } from "./local-path";
+import { localDestination, localPath } from "./local-path";
 import { LocalLink, labelled } from "./local-link";
 import { ProseSpan } from "../../../ui/prose-text";
 import { useCopy } from "../../../ui/use-copy";
 import { citationLabel, codexPath, type CodexToken } from "../codex";
 import { mentionLabel, type MentionToken } from "../mention";
+import { useEnhancerPreferences } from "../../../preferences";
+import { resolveLanguage } from "../../../i18n/settings-strings";
 import { normalizeInlineRuns } from "./normalize-inline";
 import { InlineFollowup } from "./codex-cards";
 import { parseWebLink } from "../../../tools/web-link";
@@ -26,6 +28,15 @@ import { LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE } from "../../link-card-model"
 import { dashKey, ensureLinkHoverStyle, linkHoverProps } from "./link-hover";
 
 export { inlineText } from "./inline-text";
+
+/** The inline form harnesses append to prose, drawn like the completion card's label and title. */
+function InlineBrowserComplete({ token, context }: { token: CodexToken; context: RenderContext }) {
+  const { language } = useEnhancerPreferences();
+  const zh = resolveLanguage(language) === "zh";
+  const title = token.attrs.title ?? "";
+  const label = zh ? "浏览器操作已结束" : "Browser operation ended";
+  return <ProseSpan selectable style={{ color: context.tokens.foregroundMuted }}>{title ? `${label} · ${title}` : label}</ProseSpan>;
+}
 
 /**
  * Inline runs as `ProseSpan`s (nested `Text` off iOS). Every node is
@@ -52,6 +63,10 @@ export function renderInline(
       case "codex": {
         const citation = token as unknown as CodexToken;
         if (context.literalCodex) { out.push(citation.raw); return; }
+        if (citation.kind === "browser") {
+          out.push(<InlineBrowserComplete key={key} token={citation} context={context} />);
+          return;
+        }
         if (citation.kind === "followup") {
           const item = citation.items?.[0];
           if (item) out.push(<InlineFollowup key={key} item={item} context={context} />);
@@ -139,11 +154,11 @@ export function renderInline(
       case "link": {
         // A code path in a link's label must not replace its destination on hover.
         const children = renderInline(token.tokens, { ...context, links: undefined }, key, inBold);
-        const local = localPath(token.href);
+        const local = localDestination(token.href);
         const spacing = inlineLinkSpacing(runs[index - 1], runs[index + 1], context.metrics.bodySize);
         out.push(
           local !== null ? (
-            <LocalLink key={key} markdownLink path={local} label={inlineText(token.tokens, context.literalCodex)} context={context} spacing={spacing}>
+            <LocalLink key={key} markdownLink path={local.path} anchor={local.anchor} label={inlineText(token.tokens, context.literalCodex)} context={context} spacing={spacing}>
               {children}
             </LocalLink>
           ) : (
@@ -166,7 +181,7 @@ export function renderInline(
         const local = localPath(token.href);
         if (local !== null) {
           out.push(
-            <LocalLink key={key} path={local} label={label} context={context}>
+            <LocalLink key={key} markdownLink path={local} label={label} context={context}>
               {label}
             </LocalLink>,
           );
@@ -238,7 +253,6 @@ function WebLink({ href, context, children, spacing }: {
   // A favicon is asked of a public site only: a link to this machine or the
   // local network (a dev server, a router) is never requested by drawing it.
   const site = faviconSite(web);
-  const localPreview = web && ["127.0.0.1", "localhost", "[::1]"].includes(web.host);
   const favicon = site
     ? <InlineFavicon key="favicon" site={site} size={linkFaviconSize(context.metrics.bodySize)} tokens={context.tokens} lookup={lookup} />
     : null;
@@ -254,7 +268,7 @@ function WebLink({ href, context, children, spacing }: {
         ? { dataSet: {
           ...linkHoverProps.dataSet,
           bcdash: dashKey(context.tokens.link),
-          ...(localPreview && { bchtmllink: "" }),
+          bclinkarrow: "",
           ...(web && context.links && {
             [LINK_HREF_ATTRIBUTE.slice("data-".length)]: href,
             [LINK_PANE_ATTRIBUTE.slice("data-".length)]: context.links.pane,

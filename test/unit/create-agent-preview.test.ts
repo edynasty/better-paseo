@@ -402,7 +402,7 @@ describe("create_agent preview", () => {
 
 const statusBody = "# Result\n\n**Cursor OK**\n\n" + "Long response\n".repeat(80);
 const messageEvent: Record<AgentStatus, AgentMessage["event"]> = {
-  message: "message", finished: "finished", errored: "errored", "needs permission": "permission-required", "was closed": "closed", "was canceled": "errored",
+  message: "message", finished: "finished", errored: "errored", "needs permission": "permission-required", "was closed": "closed", "was archived": "closed", "was deleted": "closed", "was canceled": "errored",
 };
 function statusView(status: AgentStatus = "finished") {
   const text = status === "message" ? statusBody : `Agent ${agentId} (卡片测试 · Cursor) ${status}.\n\n<agent-response>\n${statusBody}\n</agent-response>`;
@@ -938,6 +938,10 @@ describe("whole detail translations", () => {
         data, tokens, defaultExpanded: true, timelineCard: true,
       })));
     });
+    // The question's own switch and translate share the card header's title row.
+    const rowActions = renderer!.root.findByProps({ testID: "timeline-row-actions" });
+    expect(rowActions.findAll((node) => String(node.type) === "Pressable" && node.props.accessibilityLabel === "Show raw data")).toHaveLength(1);
+    expect(rowActions.findAll((node) => String(node.type) === "Pressable" && node.props.testID === "question-translate")).toHaveLength(1);
     await press("Show raw data");
     expect(textOf(renderer!.toJSON())).toContain(rawText);
     await act(async () => translateButton("question-translate").props.onPress({ stopPropagation() {} }));

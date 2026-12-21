@@ -20,7 +20,8 @@ import type {
 } from "@getpaseo/client";
 import { doneWindowMs, type DoneWindow } from "../../../shared/tasks-settings";
 import type { LastTurn } from "../../../shared/turn-usage-rpc";
-import type { ParentOrigin, ProviderSubagent } from "../../../shared/tasks-rpc";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import type { ParentOrigin, ProviderSubagent, tasksSyncRpc } from "../../../shared/tasks-rpc";
 import { footerModel } from "../../state/footer-model";
 import { MARK_IDS } from "../../components/marks";
 import { normalizeProvider } from "../../components/provider-logo";
@@ -33,12 +34,12 @@ import { reachesStop } from "../actions/stop-targets";
 import { matchesTaskSearch } from "./search";
 import { setRouteOwner } from "./route-owner";
 export { ownerApi } from "./route-owner";
-import { LANE_ORDER, hostKeyOf, inHostScope, isHistoryLane, remoteCard, searchMessageKey, settledAt, taskKey, type BoardCounts, type BoardFilters, type LaneId, type LaneModel, type TaskCard, type TaskChild, type TaskHost, type TaskLabel, type TaskTiming, type TaskUsage } from "../model";
+import { LANE_ORDER, hostKeyOf, inHostScope, isHistoryLane, remoteCard, searchMessageKey, settledAt, taskKey, type BoardCounts, type BoardFilters, type LaneId, type LaneModel, type StatusKind, type TaskCard, type TaskChild, type TaskHost, type TaskLabel, type TaskTiming, type TaskUsage } from "../model";
 
 export interface WorkspaceOption {
   id: string;
   name: string;
-  projectId: string;
+  projectId: string | null;
   projectName: string;
   /** The project's key and loaded icon, so a filter row draws the same icon as the project's cards. */
   projectKey?: string | null;
@@ -113,6 +114,12 @@ export interface TasksSnapshot {
   lanes: Record<LaneId, LaneModel>;
   counts: BoardCounts;
   byId: ReadonlyMap<string, TaskCard>;
+  /** Non-archived parents outside the history window that still carry visible provider subagents (running, review, or archived within window). */
+  extraProviderParents?: readonly TaskCard[];
+  /** Effective history cutoff (ms) for this snapshot, or null for all history. */
+  historyWindowMs?: number | null;
+  /** Whether this snapshot includes the archived lane. */
+  showArchived?: boolean;
   /** Filter options: workspaces grouped by project, the providers enabled in Paseo (and any other on a card), and the labels Paseo has (and any other on a card). */
   workspaces: WorkspaceOption[];
   providers: { id: string; label: string }[];
@@ -161,7 +168,7 @@ export interface TasksHandle extends TasksSnapshot {
   historyBlocked?: boolean;
   historyError?: string | null;
   clearHistoryError?(): void;
-  loadMoreSearch?(current: () => boolean): void;
+  loadMoreSearch?(current: (failed?: boolean) => boolean): void;
   beginHistorySearch?(owner: object): void;
   endHistorySearch?(owner: object): void;
   /**
@@ -183,6 +190,11 @@ export interface TasksHandle extends TasksSnapshot {
   refreshReads(): void;
   /** Read the server's unread marks again, as after a Mark unread. */
   refreshUnreads(): void;
+  /** Read the server's provider subagent archive marks again, as after Archive or Unarchive. */
+  refreshSubagentArchives?(): void;
+  /** Read marks from the server; `scope` isolates regular agent marks from provider subagent marks. */
+  refreshMarks?(scope?: "all" | "agent" | "subagent"): Promise<boolean>;
+
   /**
    * Fetch the icon for a project. `card`: the visible card it is drawn for,
    * whose host owns the project (absent for a filter menu's project, asked
@@ -459,7 +471,7 @@ function isArchived(agent: PaseoAgent): boolean {
 }
 
 function projectFor(entry: AgentEntry, workspace: PaseoWorkspace | undefined, projects: Map<string, PaseoProject>): PaseoProject | undefined {
-  const project = workspace ? projects.get(workspace.projectId) : undefined;
+  const project = workspace?.projectId ? projects.get(workspace.projectId) : undefined;
   if (project) return project;
   const key = entry.placement?.projectKey;
   return key ? [...projects.values()].find((project) => project.projectKey === key || project.projectId === key) : undefined;
@@ -640,6 +652,13 @@ interface TurnError {
 export type SubagentLoader = (since?: string) => Promise<{ version: string; subagents: ProviderSubagent[] | null }>;
 
 let subagentLoader: SubagentLoader | null = null;
+type TasksSyncLoader = (input: RpcInput<typeof tasksSyncRpc>) => Promise<RpcOutput<typeof tasksSyncRpc>>;
+let tasksSyncLoader: TasksSyncLoader | null = null;
+
+export function setTasksSyncLoader(next: TasksSyncLoader | null): void {
+  tasksSyncLoader = next;
+}
+
 /** The sidebar also drives paged seeding and follows completions without agent updates. */
 const SUBAGENT_POLL_MS = 15_000;
 /** Agent updates often travel together; one read follows a burst. */
@@ -699,6 +718,31 @@ let unreadMarksLoader: UnreadMarksLoader | null = null;
 export function setUnreadMarksLoader(next: UnreadMarksLoader | null): void {
   unreadMarksLoader = next;
 }
+
+/** `tasks.subagent-archives`: the provider subagents archived from a board, with when. */
+export type SubagentArchiveMarksLoader = () => Promise<Array<{ agentId: string; archivedAt: string }>>;
+
+let subagentArchiveMarksLoader: SubagentArchiveMarksLoader | null = null;
+
+/** `contribute` sets the loader; the marks are read with the subagents and after Archive / Unarchive. */
+export function setSubagentArchiveMarksLoader(next: SubagentArchiveMarksLoader | null): void {
+  subagentArchiveMarksLoader = next;
+}
+
+/** `tasks.subagent-marks`: atomic snapshot of all provider subagent marks (read / unread / archive). */
+export type SubagentMarksLoader = () => Promise<{
+  reads: Array<{ agentId: string; readAt: string }>;
+  unreads: Array<{ agentId: string; unreadAt: string }>;
+  archives: Array<{ agentId: string; archivedAt: string }>;
+}>;
+
+let subagentMarksLoader: SubagentMarksLoader | null = null;
+
+/** `contribute` sets the unified atomic provider subagent marks loader. */
+export function setSubagentMarksLoader(next: SubagentMarksLoader | null): void {
+  subagentMarksLoader = next;
+}
+
 
 /** `tasks.unread-clear`: drop these agents' unread marks, as the board opened them. Rejects on failure. */
 export type UnreadClearer = (agentIds: string[]) => Promise<void>;
@@ -760,19 +804,44 @@ function subagentError(count: number): string {
 }
 
 /** A provider subagent as a subtask row: no card or tab of its own, so the row opens its parent. */
-function subagentChild(subagent: ProviderSubagent, parent: TaskCard, seen: boolean): TaskChild {
+function subagentChild(
+  subagent: ProviderSubagent,
+  parent: TaskCard,
+  seen: boolean,
+  unreadAt?: number,
+  archivedAt?: string,
+): TaskChild {
   const running = subagent.status === "running";
   const startedAt = epoch(subagent.createdAt);
   const endedAt = epoch(subagent.updatedAt);
+  const archived = !running && archivedAt !== undefined;
+  const unread = !running && !archived && unreadAt !== undefined;
+  const status: StatusKind = running
+    ? "running"
+    : archived
+      ? "archived"
+      : subagent.status === "failed"
+        ? "failed"
+        : unread
+          ? "unread"
+          : "done";
+  const lane: LaneId = running
+    ? "running"
+    : archived
+      ? "archived"
+      : (subagent.status === "failed" && !seen) || unread
+        ? "review"
+        : "done";
   return {
     id: subagent.id,
     title: subagent.description?.trim() || subagent.title?.trim() || "Subagent",
-    status: running ? "running" : subagent.status === "failed" ? "failed" : "done",
+    status,
     kind: "provider",
     subtitle: subagent.subtitle,
     subagentType: subagentType(subagent.title, subagent.subtitle),
     provider: parent.provider,
-    lane: running ? "running" : subagent.status === "failed" && !seen ? "review" : "done",
+    lane,
+    ...(archived ? { archived: "agent" as const } : null),
     timing: {
       createdAt: subagent.createdAt,
       updatedAt: subagent.updatedAt,
@@ -781,6 +850,7 @@ function subagentChild(subagent: ProviderSubagent, parent: TaskCard, seen: boole
       lastUserMessageAt: null,
       lastTurnMs: !running && Number.isFinite(startedAt) && Number.isFinite(endedAt) && endedAt >= startedAt ? endedAt - startedAt : null,
       lastTurnEndedAt: running ? null : subagent.updatedAt,
+      ...(archivedAt ? { archivedAt } : null),
     },
   };
 }
@@ -798,10 +868,16 @@ function parentReadCovers(mark: ReadMark | undefined, child: ProviderSubagent, k
  * failed and moves it to review. A parent still at work keeps its lane;
  * its rows say what failed.
  */
-export function withSubagents(card: TaskCard, subagents: readonly ProviderSubagent[] | undefined, reads?: ReadonlyMap<string, ReadMark>): TaskCard {
+export function withSubagents(
+  card: TaskCard,
+  subagents: readonly ProviderSubagent[] | undefined,
+  reads?: ReadonlyMap<string, ReadMark>,
+  unreads?: ReadonlyMap<string, number>,
+  archives?: ReadonlyMap<string, string>,
+): TaskCard {
   const shown = shownSubagents(subagents);
   if (shown.length === 0) return card;
-  const failed = shown.filter((subagent) => subagent.status === "failed" && epoch(subagent.updatedAt) > epoch(card.timing.lastUserMessageAt)).length;
+  const failed = shown.filter((subagent) => subagent.status === "failed" && !archives?.has(subagentReadKey(card.id, subagent)) && epoch(subagent.updatedAt) > epoch(card.timing.lastUserMessageAt)).length;
   const finished = card.lane === "review" || card.lane === "done";
   return {
     ...card,
@@ -810,7 +886,10 @@ export function withSubagents(card: TaskCard, subagents: readonly ProviderSubage
       : null),
     children: [...card.children, ...shown.map(subagent => {
       const key = subagentReadKey(card.id, subagent);
-      return subagentChild(subagent, card, reads?.has(key) === true || parentReadCovers(reads?.get(card.id), subagent, key));
+      const seen = reads?.has(key) === true || parentReadCovers(reads?.get(card.id), subagent, key);
+      const unreadAt = unreads?.get(key);
+      const archivedAt = archives?.get(key);
+      return subagentChild(subagent, card, seen, unreadAt, archivedAt);
     })],
   };
 }
@@ -907,6 +986,7 @@ export function subagentCardsOf(parent: TaskCard): TaskCard[] {
         openTab: false,
         stoppable: false,
         autoReadTimeline: parent.autoReadTimeline,
+        ...(child.archived ? { archived: child.archived } : null),
         subagent: { subtitle: child.subtitle ?? null, type: child.subagentType ?? null },
         // On the all-hosts board, its parent's host pill.
         ...(parent.host ? { host: parent.host } : null),
@@ -923,18 +1003,49 @@ export function subagentCardsOf(parent: TaskCard): TaskCard[] {
  * them on their parent's card while it shares their lane. Returns `lanes`
  * itself while no card has one.
  */
-export function withSubagentCards(lanes: Record<LaneId, LaneModel>): Record<LaneId, LaneModel> {
+export function withSubagentCards(
+  lanes: Record<LaneId, LaneModel>,
+  options?: {
+    showArchived?: boolean;
+    extraParents?: readonly TaskCard[];
+    historyWindowMs?: number | null;
+    now?: number;
+  },
+): Record<LaneId, LaneModel> {
+  const showArchived = options?.showArchived;
+  const cutoff = options?.historyWindowMs;
+  const now = options?.now ?? Date.now();
   const added = new Map<LaneId, TaskCard[]>();
+  const seenParents = new Set<string>();
+  const addFrom = (card: TaskCard, parentOffBoard: boolean) => {
+    if (card.lane === "archived" || !card.children.some((child) => child.kind === "provider")) return;
+    const key = taskKey(card);
+    if (seenParents.has(key)) return;
+    seenParents.add(key);
+    for (const sub of subagentCardsOf(card)) {
+      if (sub.lane === "archived") {
+        if (showArchived === false) continue;
+        if (cutoff != null) {
+          const at = Date.parse(archivedOrderAt(sub));
+          if (!Number.isFinite(at) || now - at > cutoff) continue;
+        }
+      } else if (parentOffBoard && sub.lane === "done") {
+        continue;
+      }
+      const cardToAdd = parentOffBoard && sub.parent && !sub.parent.missing
+        ? { ...sub, parent: { ...sub.parent, missing: true } }
+        : sub;
+      const list = added.get(cardToAdd.lane);
+      if (list) list.push(cardToAdd);
+      else added.set(cardToAdd.lane, [cardToAdd]);
+    }
+  };
   for (const id of LANE_ORDER) {
     if (id === "archived") continue;
-    for (const card of lanes[id].cards) {
-      if (!card.children.some((child) => child.kind === "provider")) continue;
-      for (const sub of subagentCardsOf(card)) {
-        const list = added.get(sub.lane);
-        if (list) list.push(sub);
-        else added.set(sub.lane, [sub]);
-      }
-    }
+    for (const card of lanes[id].cards) addFrom(card, false);
+  }
+  if (options?.extraParents) {
+    for (const card of options.extraParents) addFrom(card, true);
   }
   if (added.size === 0) return lanes;
   const out = { ...lanes };
@@ -1365,6 +1476,8 @@ interface TaskStore {
   refreshParent(id: string): Promise<boolean | null>;
   refreshReads(): void;
   refreshUnreads(): void;
+  refreshSubagentArchives(): void;
+  refreshMarks(): Promise<boolean>;
   openedAgent(id: string): void;
   requestProjectIcon(projectId: string): void;
 }
@@ -1470,6 +1583,11 @@ function createStore(api: PaseoApi): TaskStore {
   /** Parents read by id because they are not on the board: their title and whether they are archived. */
   const resolvedParents = new Map<string, { title: string | null; archived: boolean | null }>();
   const parentReads = new Set<string>();
+  const queuedParents = new Set<string>();
+  const requestedParents = new Set<string>();
+  const urgentParents = new Set<string>();
+  const parentFollowUps = new Map<string, number>();
+  let activeParents = 0;
   const projectIcons = new Map<string, ProjectIconValue>();
   const iconRequests = new Set<string>();
   /** Icons asked of the server's loader in this task, sent together as one `tasks.project-icons` call. */
@@ -1532,11 +1650,19 @@ function createStore(api: PaseoApi): TaskStore {
   const subagentsByParent = new Map<string, ProviderSubagent[]>();
   let subagentVersion: string | undefined;
   let subagentTimer: ReturnType<typeof setTimeout> | null = null;
-  let subagentReading = false;
+  let subagentReadingRun: number | null = null;
+  let agentMarksTimer: ReturnType<typeof setTimeout> | null = null;
+  let agentMarksReadingRun: number | null = null;
+
+  /** True once the initial provider subagent marks snapshot succeeded (or no subagent marks loader is configured). */
+  let subagentMarksInitialized = false;
   /** The server's read marks (`tasks.reads`), as epoch ms by agent. */
   const readMarks = new Map<string, ReadMark>();
   /** The server's unread marks (`tasks.unreads`), as epoch ms by agent. */
   const unreadMarks = new Map<string, number>();
+  /** The server's provider subagent archive marks (`tasks.subagent-archives`), as ISO timestamps by key. */
+  const subagentArchiveMarks = new Map<string, string>();
+
   /** Agents the board opened whose unread clear is still out (`openedAgent`). */
   const clearingUnreads = new Map<string, number>();
   /** Provider subagent parents asked for by id, once per version of the list. */
@@ -1544,7 +1670,7 @@ function createStore(api: PaseoApi): TaskStore {
   /** One read per parent, with a follow-up if a list removes it meanwhile. */
   const subagentParentReads = new Map<string, { asked: number; again: boolean }>();
   /** Identity supersedes older answers and retries even after the latest read finishes. */
-  const latestParentReads = new Map<string, { asked: number; pending: boolean }>();
+  const latestParentReads = new Map<string, { asked: number; pending: boolean; childUpdated: boolean }>();
   /**
    * A read by id of this agent is out: what it answers was taken before any
    * update the board hears meanwhile, and lands unless its record changed.
@@ -1728,7 +1854,7 @@ function createStore(api: PaseoApi): TaskStore {
   let countLanesCaches: { key: string; snapshot: CountLanesSnapshot }[] = [];
   let countsDirty = true;
   let countsScope: CountScope | undefined;
-  let loadingDone = false;
+  let loadingDone: object | null = null;
   let historyError: string | null = null;
   let searchPages: { cursor: string | null; tail: string | null; keys: Set<string> } | null = null;
   const historySearchOwners = new Set<object>();
@@ -2079,7 +2205,7 @@ function createStore(api: PaseoApi): TaskStore {
             .filter((child): child is TaskChild => child !== null)
             .sort((left, right) => compareText(left.title, right.title))
         : [],
-    }, subagentsByParent.get(id), readMarks), readAt, latestFailure(id)), unreadMarks.get(id), readAt)), archivedKind, workspaceArchiveState);
+    }, subagentsByParent.get(id), readMarks, unreadMarks, subagentArchiveMarks), readAt, latestFailure(id)), unreadMarks.get(id), readAt)), archivedKind, workspaceArchiveState);
     const failureAt = latestFailure(id);
     if (Number.isFinite(failureAt)) next.errorOccurredAt = failureAt;
     const previous = cards.get(id);
@@ -2879,7 +3005,10 @@ function createStore(api: PaseoApi): TaskStore {
       // The done lane starts over from its first page, as `doneCursor` below
       // does: a page read once hears of no archive made while disconnected.
       // A page asked for after the old first page belongs to it: it must not land on the new one.
-      if (sourceKey === DONE_SUBSCRIPTION) doneSnapshots += 1;
+      if (sourceKey === DONE_SUBSCRIPTION) {
+        doneSnapshots += 1;
+        loadingDone = null;
+      }
       // A refresh's first page, its later pages to be read again: what the old
       // first page held and the new one does not (pushed onto the second page
       // by a task added at the top) stays until those pages land and replace
@@ -3552,8 +3681,61 @@ function createStore(api: PaseoApi): TaskStore {
    * sooner. A burst of agent updates moves it up to `SUBAGENT_SETTLE_MS`;
    * a read schedules the next poll.
    */
+  let unsupportedSync: TasksSyncLoader | null = null;
+  let agentMarksDueAt = Number.POSITIVE_INFINITY;
+  function scheduleAgentMarks(delay: number) {
+    if (!local || consumers === 0 || !(tasksSyncLoader || readMarksLoader || unreadMarksLoader || parentOriginsLoader)) return;
+    const due = Date.now() + delay;
+    if (agentMarksTimer !== null && agentMarksDueAt <= due) return;
+    if (agentMarksTimer !== null) clearTimeout(agentMarksTimer);
+    agentMarksDueAt = due;
+    const run = generation;
+    agentMarksTimer = setTimeout(() => {
+      agentMarksTimer = null;
+      agentMarksDueAt = Number.POSITIVE_INFINITY;
+      if (run === generation) void pollAgentMarks(run);
+    }, delay);
+  }
+
+  async function pollAgentMarks(run: number) {
+    if (agentMarksReadingRun === run) return;
+    agentMarksReadingRun = run;
+    try {
+      const sync = tasksSyncLoader;
+      if (sync && sync !== unsupportedSync) {
+        const read = ++readRequest;
+        const unread = ++unreadRequest;
+        let result: RpcOutput<typeof tasksSyncRpc>;
+        try {
+          result = await sync({ originsSince: originsVersion });
+        } catch (error) {
+          if (run !== generation || sync !== tasksSyncLoader) return;
+          // Only an absent method identifies a legacy server. Retry other failures next poll.
+          if (!/does not contribute RPC tasks\.sync\b|unknown RPC (?:method: )?tasks\.sync\b/i.test(String(error))) {
+            console.error("[better-paseo] tasks.sync", error);
+            return;
+          }
+          unsupportedSync = sync;
+          await Promise.all([readAgentMarks(run), readOrigins(run)]);
+          return;
+        }
+        if (run !== generation || sync !== tasksSyncLoader) return;
+        batchUpdates(() => {
+          applyAgentMarks(read, result.reads, unread, result.unreads, "agent");
+          if (result.origins) applyOrigins(result.origins);
+        });
+        return;
+      }
+      await Promise.all([readAgentMarks(run), readOrigins(run)]);
+    } finally {
+      if (agentMarksReadingRun === run) agentMarksReadingRun = null;
+      if (run === generation) scheduleAgentMarks(SUBAGENT_POLL_MS);
+    }
+  }
+
   let subagentDueAt = Number.POSITIVE_INFINITY;
   function scheduleSubagents(delay: number) {
+    scheduleAgentMarks(delay);
     if (!(local ? subagentLoader : null) || consumers === 0) return;
     const due = Date.now() + delay;
     if (subagentTimer !== null && subagentDueAt <= due) return;
@@ -3569,12 +3751,17 @@ function createStore(api: PaseoApi): TaskStore {
 
   async function readSubagents(run: number) {
     const loader = (local ? subagentLoader : null);
-    if (!loader || subagentReading) return;
-    subagentReading = true;
+    if (!loader || subagentReadingRun === run) return;
+    subagentReadingRun = run;
     try {
-      await readReads(run);
-      await readUnreads(run);
-      await readOrigins(run);
+      // Provider subagent polling runs independently of `pollAgentMarks`, so a hanging
+      // `tasks.subagent-marks` call never stalls regular agent mark polling or refreshes.
+      const subMarksOk = await readSubagentMarks(run);
+      if (run !== generation) return;
+      // On cold start, wait until provider subagent marks have loaded at least once so
+      // archived subagents are never flashed into active lanes with an empty mark set.
+      if (!subMarksOk && !subagentMarksInitialized) return;
+
       const result = await loader(subagentVersion);
       if (run !== generation) return;
       if (result.subagents) applySubagents(result.version, result.subagents);
@@ -3585,10 +3772,12 @@ function createStore(api: PaseoApi): TaskStore {
     } catch {
       // An older server without `tasks.subagents`, or a failed read: no rows until the next one.
     } finally {
-      subagentReading = false;
+      if (subagentReadingRun === run) subagentReadingRun = null;
       if (run === generation) scheduleSubagents(SUBAGENT_POLL_MS);
     }
   }
+
+
 
   function applySubagents(version: string, subagents: ProviderSubagent[]) {
     subagentVersion = version;
@@ -3615,19 +3804,24 @@ function createStore(api: PaseoApi): TaskStore {
   /** Keep the same failed parents for sidebar counts and the full board. */
   function failsBySubagent(id: string, lastUserMessageAt: string | null): boolean {
     const mark = readMarks.get(id);
-    return subagentsByParent.get(id)?.some(subagent => subagent.status === "failed"
-      && epoch(subagent.updatedAt) > epoch(lastUserMessageAt)
-      && !parentReadCovers(mark, subagent, subagentReadKey(id, subagent))) ?? false;
+    return subagentsByParent.get(id)?.some(subagent => {
+      if (subagent.status !== "failed") return false;
+      const key = subagentReadKey(id, subagent);
+      return epoch(subagent.updatedAt) > epoch(lastUserMessageAt)
+        && !subagentArchiveMarks.has(key)
+        && !parentReadCovers(mark, subagent, key);
+    }) ?? false;
   }
 
   /** The latest failure the board knows the time of: the last turn's error, or a provider subagent's. */
   function latestFailure(id: string): number {
     let at = turnErrors.get(id)?.endedAt ?? Number.NEGATIVE_INFINITY;
     for (const subagent of subagentsByParent.get(id) ?? []) {
-      if (subagent.status === "failed") at = Math.max(at, epoch(subagent.updatedAt));
+      if (subagent.status === "failed" && !subagentArchiveMarks.has(subagentReadKey(id, subagent))) at = Math.max(at, epoch(subagent.updatedAt));
     }
     return at;
   }
+
 
   /** The server's inferred origins; a changed one relinks its card to the parent it names. */
   async function readOrigins(run: number) {
@@ -3635,32 +3829,261 @@ function createStore(api: PaseoApi): TaskStore {
     if (!loader) return;
     try {
       const result = await loader(originsVersion);
-      if (run !== generation) return;
-      originsVersion = result.version;
-      if (!result.origins) return;
-      const next = new Map(result.origins.map((origin) => [origin.agentId, origin.parentAgentId] as const));
-      const changed = new Set<string>();
-      for (const [id, parentId] of next) if (serverOrigins.get(id) !== parentId) changed.add(id);
-      for (const id of serverOrigins.keys()) if (!next.has(id)) changed.add(id);
-      serverOrigins.clear();
-      for (const [id, parentId] of next) serverOrigins.set(id, parentId);
-      if (changed.size === 0) return;
-      batchUpdates(() => {
-        for (const id of changed) {
-          const entry = entries.get(id);
-          if (!entry) continue;
-          replaceOriginLink(id, parentIdOf(entry.agent) ? null : serverOrigins.get(id) ?? null);
-          refreshFinalCard(id);
-        }
-        notify();
-      });
+      if (run === generation) applyOrigins(result);
     } catch {
       // An older server without `tasks.parent-origins`, or a failed read: the cards name no former parent.
     }
   }
 
+  function applyOrigins(result: Awaited<ReturnType<ParentOriginsLoader>>) {
+    originsVersion = result.version;
+    if (!result.origins) return;
+    const next = new Map(result.origins.map((origin) => [origin.agentId, origin.parentAgentId] as const));
+    const changed = new Set<string>();
+    for (const [id, parentId] of next) if (serverOrigins.get(id) !== parentId) changed.add(id);
+    for (const id of serverOrigins.keys()) if (!next.has(id)) changed.add(id);
+    serverOrigins.clear();
+    for (const [id, parentId] of next) serverOrigins.set(id, parentId);
+    if (changed.size === 0) return;
+    batchUpdates(() => {
+      for (const id of changed) {
+        const entry = entries.get(id);
+        if (!entry) continue;
+        replaceOriginLink(id, parentIdOf(entry.agent) ? null : serverOrigins.get(id) ?? null);
+        refreshFinalCard(id);
+      }
+      notify();
+    });
+  }
+
   let readRequest = 0;
   let appliedReadRequest = 0;
+  let unreadRequest = 0;
+  let appliedUnreadRequest = 0;
+  let subagentArchiveRequest = 0;
+  let appliedSubagentArchiveRequest = 0;
+  let subagentMarksRequest = 0;
+  let appliedSubagentMarksRequest = 0;
+
+  const isSubagentMarkKey = (id: string) => id.includes("/");
+
+  function applyMarkDelta(changed: ReadonlySet<string>) {
+    if (changed.size === 0) return;
+    batchUpdates(() => {
+      for (const id of changed) {
+        // A mark change can re-qualify a parent that was previously dropped from the store.
+        if (!entries.has(id)) subagentParentsAsked.delete(id);
+        refreshFinalCard(id);
+        const parent = parentByChild.get(id);
+        if (parent) refreshFinalCard(parent);
+      }
+      syncSubagentParents();
+      notify();
+    });
+  }
+
+  /** Replace entries in `readMarks` matching `scope` (`"all"`, `"agent"`, or `"subagent"`). */
+  function mergeReadMarks(
+    marks: Array<{ agentId: string; readAt: string; failureKeys?: string[] }>,
+    changed: Set<string>,
+    scope: "all" | "agent" | "subagent" = "all",
+  ) {
+    const match = (id: string) => scope === "all" || (scope === "subagent" ? isSubagentMarkKey(id) : !isSubagentMarkKey(id));
+    const next = new Map<string, ReadMark>();
+    for (const mark of marks) {
+      if (!match(mark.agentId)) continue;
+      const at = Date.parse(mark.readAt);
+      if (Number.isFinite(at)) next.set(mark.agentId, { at, failureKeys: mark.failureKeys });
+    }
+    let diff = false;
+    for (const [id, mark] of next) {
+      const previous = readMarks.get(id);
+      if (previous?.at !== mark.at || JSON.stringify(previous.failureKeys) !== JSON.stringify(mark.failureKeys)) {
+        changed.add(id.split("/", 1)[0]!);
+        diff = true;
+      }
+    }
+    for (const id of readMarks.keys()) {
+      if (match(id) && !next.has(id)) {
+        changed.add(id.split("/", 1)[0]!);
+        diff = true;
+      }
+    }
+    if (!diff) return;
+    for (const id of [...readMarks.keys()]) if (match(id)) readMarks.delete(id);
+    for (const [id, mark] of next) readMarks.set(id, mark);
+  }
+
+  /** Replace entries in `unreadMarks` matching `scope` (`"all"`, `"agent"`, or `"subagent"`). */
+  function mergeUnreadMarks(
+    marks: Array<{ agentId: string; unreadAt: string }>,
+    changed: Set<string>,
+    scope: "all" | "agent" | "subagent" = "all",
+  ) {
+    const match = (id: string) => scope === "all" || (scope === "subagent" ? isSubagentMarkKey(id) : !isSubagentMarkKey(id));
+    const next = new Map<string, number>();
+    for (const mark of marks) {
+      if (!match(mark.agentId)) continue;
+      const at = Date.parse(mark.unreadAt);
+      // A read that left before an open's clear landed still lists the mark.
+      if (Number.isFinite(at) && !clearingUnreads.has(mark.agentId)) next.set(mark.agentId, at);
+    }
+    let diff = false;
+    for (const [id, at] of next) {
+      if (unreadMarks.get(id) !== at) {
+        changed.add(id.split("/", 1)[0]!);
+        diff = true;
+      }
+    }
+    for (const id of unreadMarks.keys()) {
+      if (match(id) && !next.has(id)) {
+        changed.add(id.split("/", 1)[0]!);
+        diff = true;
+      }
+    }
+    if (!diff) return;
+    for (const id of [...unreadMarks.keys()]) if (match(id)) unreadMarks.delete(id);
+    for (const [id, at] of next) unreadMarks.set(id, at);
+  }
+
+  function mergeSubagentArchiveMarks(marks: Array<{ agentId: string; archivedAt: string }>, changed: Set<string>) {
+    const next = new Map<string, string>();
+    for (const mark of marks) {
+      if (Number.isFinite(Date.parse(mark.archivedAt))) next.set(mark.agentId, mark.archivedAt);
+    }
+    let diff = false;
+    for (const [id, at] of next) {
+      if (subagentArchiveMarks.get(id) !== at) {
+        changed.add(id.split("/", 1)[0]!);
+        diff = true;
+      }
+    }
+    for (const id of subagentArchiveMarks.keys()) {
+      if (!next.has(id)) {
+        changed.add(id.split("/", 1)[0]!);
+        diff = true;
+      }
+    }
+    if (!diff) return;
+    subagentArchiveMarks.clear();
+    for (const [id, at] of next) subagentArchiveMarks.set(id, at);
+  }
+
+  /**
+   * Read provider subagent marks atomically. Prefers the unified `tasks.subagent-marks`
+   * single-RPC snapshot so read / unread / archive never tear across concurrent transitions;
+   * falls back to the three individual loaders when only those are configured.
+   */
+  async function readSubagentMarks(run: number): Promise<boolean> {
+    const unified = local ? subagentMarksLoader : null;
+    if (unified) {
+      const request = ++subagentMarksRequest;
+      try {
+        const snapshot = await unified();
+        if (run !== generation) return false;
+        if (request >= appliedSubagentMarksRequest) {
+          appliedSubagentMarksRequest = request;
+          subagentMarksInitialized = true;
+          const changed = new Set<string>();
+          mergeReadMarks(snapshot.reads, changed, "subagent");
+          mergeUnreadMarks(snapshot.unreads, changed, "subagent");
+          mergeSubagentArchiveMarks(snapshot.archives, changed);
+          applyMarkDelta(changed);
+        }
+        return true;
+      } catch {
+        // Do not overwrite existing subagent marks on failure; caller decides whether to report.
+        return false;
+      }
+    }
+    const rLoader = local ? readMarksLoader : null;
+    const uLoader = local ? unreadMarksLoader : null;
+    const aLoader = local ? subagentArchiveMarksLoader : null;
+    if (!rLoader && !uLoader && !aLoader) {
+      subagentMarksInitialized = true;
+      return true;
+    }
+    const rReq = rLoader ? ++readRequest : 0;
+    const uReq = uLoader ? ++unreadRequest : 0;
+    const aReq = aLoader ? ++subagentArchiveRequest : 0;
+    const [rRes, uRes, aRes] = await Promise.allSettled([
+      rLoader ? rLoader() : Promise.resolve(null),
+      uLoader ? uLoader() : Promise.resolve(null),
+      aLoader ? aLoader() : Promise.resolve(null),
+    ]);
+    if (run !== generation) return false;
+    if ((rLoader && (rRes.status !== "fulfilled" || rRes.value === null))
+      || (uLoader && (uRes.status !== "fulfilled" || uRes.value === null))
+      || (aLoader && (aRes.status !== "fulfilled" || aRes.value === null))) {
+      return false;
+    }
+    subagentMarksInitialized = true;
+    const changed = new Set<string>();
+    if (rLoader && rRes.status === "fulfilled" && rRes.value !== null && rReq >= appliedReadRequest) {
+      appliedReadRequest = rReq;
+      mergeReadMarks(rRes.value, changed, "subagent");
+    }
+    if (uLoader && uRes.status === "fulfilled" && uRes.value !== null && uReq >= appliedUnreadRequest) {
+      appliedUnreadRequest = uReq;
+      mergeUnreadMarks(uRes.value, changed, "subagent");
+    }
+    if (aLoader && aRes.status === "fulfilled" && aRes.value !== null && aReq >= appliedSubagentArchiveRequest) {
+      appliedSubagentArchiveRequest = aReq;
+      mergeSubagentArchiveMarks(aRes.value, changed);
+    }
+    applyMarkDelta(changed);
+    return true;
+  }
+
+  /**
+   * Read regular agent read/unread marks independently of provider subagent archive marks,
+   * so an archive RPC failure never blocks normal task read/unread synchronization.
+   */
+  async function readAgentMarks(run: number): Promise<boolean> {
+    const rLoader = local ? readMarksLoader : null;
+    const uLoader = local ? unreadMarksLoader : null;
+    if (!rLoader && !uLoader) return true;
+    // When unified `subagentMarksLoader` is active, subagent keys come exclusively from it
+    // so regular refreshes cannot split or overwrite provider subagent state.
+    const scope: "all" | "agent" = subagentMarksLoader ? "agent" : (subagentArchiveMarksLoader ? "agent" : "all");
+    const rReq = rLoader ? ++readRequest : 0;
+    const uReq = uLoader ? ++unreadRequest : 0;
+    const [rRes, uRes] = await Promise.allSettled([
+      rLoader ? rLoader() : Promise.resolve(null),
+      uLoader ? uLoader() : Promise.resolve(null),
+    ]);
+    if (run !== generation) return false;
+    const reads = rRes.status === "fulfilled" ? rRes.value : null;
+    const unreads = uRes.status === "fulfilled" ? uRes.value : null;
+    applyAgentMarks(rReq, reads, uReq, unreads, scope);
+    return (!rLoader || reads !== null) && (!uLoader || unreads !== null);
+  }
+
+  function applyAgentMarks(
+    read: number, reads: Awaited<ReturnType<ReadMarksLoader>> | null,
+    unread: number, unreads: Awaited<ReturnType<UnreadMarksLoader>> | null,
+    scope: "agent" | "all",
+  ) {
+    const changed = new Set<string>();
+    if (reads && read >= appliedReadRequest) {
+      appliedReadRequest = read;
+      mergeReadMarks(reads, changed, scope);
+    }
+    if (unreads && unread >= appliedUnreadRequest) {
+      appliedUnreadRequest = unread;
+      mergeUnreadMarks(unreads, changed, scope);
+    }
+    applyMarkDelta(changed);
+  }
+
+  /** Read marks for the requested scope (`"all"`, `"agent"`, or `"subagent"`). */
+  async function readAllMarks(run: number, scope: "all" | "agent" | "subagent" = "all"): Promise<boolean> {
+    if (scope === "agent") return readAgentMarks(run);
+    if (scope === "subagent") return readSubagentMarks(run);
+    const [agentOk, subOk] = await Promise.all([readAgentMarks(run), readSubagentMarks(run)]);
+    return agentOk && subOk;
+  }
+
   /** The server's read marks; a changed one moves its card (and lets a failed parent go). */
   async function readReads(run: number) {
     const loader = (local ? readMarksLoader : null);
@@ -3670,29 +4093,9 @@ function createStore(api: PaseoApi): TaskStore {
       const marks = await loader();
       if (run !== generation || request < appliedReadRequest) return;
       appliedReadRequest = request;
-      const next = new Map<string, ReadMark>();
-      for (const mark of marks) {
-        const at = Date.parse(mark.readAt);
-        if (Number.isFinite(at)) next.set(mark.agentId, { at, failureKeys: mark.failureKeys });
-      }
       const changed = new Set<string>();
-      for (const [id, mark] of next) {
-        const previous = readMarks.get(id);
-        if (previous?.at !== mark.at || JSON.stringify(previous.failureKeys) !== JSON.stringify(mark.failureKeys)) changed.add(id.split("/", 1)[0]!);
-      }
-      for (const id of readMarks.keys()) if (!next.has(id)) changed.add(id.split("/", 1)[0]!);
-      if (changed.size === 0) return;
-      readMarks.clear();
-      for (const [id, mark] of next) readMarks.set(id, mark);
-      batchUpdates(() => {
-        for (const id of changed) {
-          refreshFinalCard(id);
-          const parent = parentByChild.get(id);
-          if (parent) refreshFinalCard(parent);
-        }
-        syncSubagentParents();
-        notify();
-      });
+      mergeReadMarks(marks, changed, subagentMarksLoader ? "agent" : "all");
+      applyMarkDelta(changed);
     } catch {
       // An older server without `tasks.reads`, or a failed read: the marks stay as they were.
     }
@@ -3702,41 +4105,59 @@ function createStore(api: PaseoApi): TaskStore {
   async function readUnreads(run: number) {
     const loader = (local ? unreadMarksLoader : null);
     if (!loader) return;
+    const request = ++unreadRequest;
     try {
       const marks = await loader();
-      if (run !== generation) return;
-      const next = new Map<string, number>();
-      for (const mark of marks) {
-        const at = Date.parse(mark.unreadAt);
-        // A read that left before an open's clear landed still lists the mark.
-        if (Number.isFinite(at) && !clearingUnreads.has(mark.agentId)) next.set(mark.agentId, at);
-      }
+      if (run !== generation || request < appliedUnreadRequest) return;
+      appliedUnreadRequest = request;
       const changed = new Set<string>();
-      for (const [id, at] of next) if (unreadMarks.get(id) !== at) changed.add(id);
-      for (const id of unreadMarks.keys()) if (!next.has(id)) changed.add(id);
-      if (changed.size === 0) return;
-      unreadMarks.clear();
-      for (const [id, at] of next) unreadMarks.set(id, at);
-      batchUpdates(() => {
-        for (const id of changed) {
-          refreshFinalCard(id);
-          const parent = parentByChild.get(id);
-          if (parent) refreshFinalCard(parent);
-        }
-        syncSubagentParents();
-        notify();
-      });
+      mergeUnreadMarks(marks, changed, subagentMarksLoader ? "agent" : "all");
+      applyMarkDelta(changed);
     } catch {
       // An older server without `tasks.unreads`, or a failed read: the marks stay as they were.
     }
   }
 
+  /** The server's provider subagent archive marks; a changed one moves a provider subagent card to/from archived. */
+  async function readSubagentArchives(run: number) {
+    const loader = (local ? subagentArchiveMarksLoader : null);
+    if (!loader) return;
+    const request = ++subagentArchiveRequest;
+    try {
+      const marks = await loader();
+      if (run !== generation || request < appliedSubagentArchiveRequest) return;
+      appliedSubagentArchiveRequest = request;
+      const changed = new Set<string>();
+      mergeSubagentArchiveMarks(marks, changed);
+      applyMarkDelta(changed);
+    } catch {
+      // An older server without `tasks.subagent-archives`, or a failed read: the marks stay as they were.
+    }
+  }
+
+
   function hasRunningProviderSubagent(id: string): boolean {
     return subagentsByParent.get(id)?.some(({ status }) => status === "running") ?? false;
   }
 
+  function hasUnreadProviderSubagent(id: string): boolean {
+    return subagentsByParent.get(id)?.some((subagent) => {
+      if (subagent.status === "running") return false;
+      const key = subagentReadKey(id, subagent);
+      return !subagentArchiveMarks.has(key) && unreadMarks.has(key);
+    }) ?? false;
+  }
+
+  function hasArchivedProviderSubagent(id: string): boolean {
+    if (!archivedLane) return false;
+    return subagentsByParent.get(id)?.some((subagent) => {
+      if (subagent.status === "running") return false;
+      return subagentArchiveMarks.has(subagentReadKey(id, subagent));
+    }) ?? false;
+  }
+
   function holdsSubagentParent(agent: PaseoAgent): boolean {
-    return !isArchived(agent) && (hasRunningProviderSubagent(agent.id) || failsBySubagent(agent.id, agent.lastUserMessageAt));
+    return !isArchived(agent) && (hasRunningProviderSubagent(agent.id) || failsBySubagent(agent.id, agent.lastUserMessageAt) || hasUnreadProviderSubagent(agent.id) || hasArchivedProviderSubagent(agent.id));
   }
 
   /** Provider subagent cards need their parent even when no agent list holds it. */
@@ -3752,7 +4173,10 @@ function createStore(api: PaseoApi): TaskStore {
     let failureBudget = FAILED_SUBAGENT_PARENTS_FETCHED;
     for (const [id, subagents] of subagentsByParent) {
       const running = hasRunningProviderSubagent(id);
-      if (!running && !subagents.some(({ status }) => status === "failed")) continue;
+      const unread = hasUnreadProviderSubagent(id);
+      const archivedSub = hasArchivedProviderSubagent(id);
+      if (!running && !unread && !archivedSub && !subagents.some(({ status }) => status === "failed")) continue;
+
       const entry = entries.get(id);
       if (entry) {
         if (holdsSubagentParent(entry.agent)) members.add(id);
@@ -4016,8 +4440,8 @@ function createStore(api: PaseoApi): TaskStore {
     let changed = !previous || boardShapeOf(previous) !== boardShapeOf(workspace);
     for (const [id, entry] of entries) {
       if (entry.agent.workspaceId !== workspace.id) continue;
-      const project = projects.get(workspace.projectId);
-      const base = buildBaseCard(entry, workspace, project, colorNames, modelCatalogs.get(entry.agent.provider), projectIcons.get(workspace.projectId));
+      const project = workspace.projectId ? projects.get(workspace.projectId) : undefined;
+      const base = buildBaseCard(entry, workspace, project, colorNames, modelCatalogs.get(entry.agent.provider), workspace.projectId ? projectIcons.get(workspace.projectId) : undefined);
       baseCards.set(id, base);
       if (refreshWithKin(id)) changed = true;
     }
@@ -4398,7 +4822,7 @@ function createStore(api: PaseoApi): TaskStore {
     for (const [id, entry] of entries) {
       if (entry.agent.workspaceId !== workspaceId) continue;
       const workspace = workspaces.get(workspaceId);
-      const project = workspace ? projects.get(workspace.projectId) : undefined;
+      const project = workspace?.projectId ? projects.get(workspace.projectId) : undefined;
       baseCards.set(id, buildBaseCard(entry, workspace, project, colorNames, modelCatalogs.get(entry.agent.provider), project ? projectIcons.get(project.projectId) : undefined));
       refreshFinalCard(id);
       for (const childId of linkedChildrenOf(id)) refreshFinalCard(childId);
@@ -4653,7 +5077,7 @@ function createStore(api: PaseoApi): TaskStore {
         doneRun += 1;
         stopSubscription(DONE_SUBSCRIPTION);
         // A page in flight belongs to the old list, and the old cursor to its filter.
-        loadingDone = false;
+        loadingDone = null;
         doneReloading = true;
         openDoneList();
       }
@@ -4686,8 +5110,16 @@ function createStore(api: PaseoApi): TaskStore {
     if (archivedLane === on) return;
     archivedLane = on;
     for (const id of entries.keys()) refreshFinalCard(id);
+    if (on) {
+      for (const key of subagentArchiveMarks.keys()) {
+        const parentId = key.split("/", 1)[0]!;
+        if (!entries.has(parentId)) subagentParentsAsked.delete(parentId);
+      }
+    }
+    syncSubagentParents();
     notify();
   }
+
 
   function startDone() {
     doneReady = false;
@@ -4733,7 +5165,7 @@ function createStore(api: PaseoApi): TaskStore {
     for (const id of [...entries.keys()]) if (memberSetsContaining(id).length === 0) dropIfUnreferenced(id);
     doneCursor = null;
     doneTailAt = null;
-    loadingDone = false;
+    loadingDone = null;
     doneListLanded();
     doneReady = false;
     notify();
@@ -4823,6 +5255,11 @@ function createStore(api: PaseoApi): TaskStore {
     originByChild.clear();
     resolvedParents.clear();
     parentReads.clear();
+    queuedParents.clear();
+    requestedParents.clear();
+    urgentParents.clear();
+    parentFollowUps.clear();
+    // SDK reads outlive a board. Their slots are released only when they settle.
     workspaces.clear();
     workspaceArchiveTimes.clear();
     // What the board knew of the workspaces is of the closed board: a
@@ -4858,7 +5295,15 @@ function createStore(api: PaseoApi): TaskStore {
     if (subagentTimer !== null) clearTimeout(subagentTimer);
     subagentTimer = null;
     subagentDueAt = Number.POSITIVE_INFINITY;
+    subagentReadingRun = null;
+    if (agentMarksTimer !== null) clearTimeout(agentMarksTimer);
+    agentMarksTimer = null;
+    agentMarksDueAt = Number.POSITIVE_INFINITY;
+    agentMarksReadingRun = null;
+    subagentMarksInitialized = false;
+
     subagentsByParent.clear();
+
     subagentParentsAsked.clear();
     subagentParentReads.clear();
     latestParentReads.clear();
@@ -4868,6 +5313,7 @@ function createStore(api: PaseoApi): TaskStore {
     originsVersion = undefined;
     readMarks.clear();
     unreadMarks.clear();
+    subagentArchiveMarks.clear();
     statusReady = false;
     waitingReady = false;
     attentionReady = false;
@@ -4877,7 +5323,7 @@ function createStore(api: PaseoApi): TaskStore {
     workspaceCheckRun = null;
     doneCursor = null;
     doneTailAt = null;
-    loadingDone = false;
+    loadingDone = null;
     doneReady = false;
     doneReloading = false;
     archivedHistoryReady = false;
@@ -4907,13 +5353,13 @@ function createStore(api: PaseoApi): TaskStore {
     return [...workspaces.values()]
       .filter((workspace) => !workspace.archivingAt && (!workspace.background || visibleWorkspaceIds.has(workspace.id)))
       .map((workspace) => {
-        const project = projects.get(workspace.projectId);
-        const icon = projectIcons.get(workspace.projectId);
+        const project = workspace.projectId ? projects.get(workspace.projectId) : undefined;
+        const icon = workspace.projectId ? projectIcons.get(workspace.projectId) : undefined;
         return {
           id: workspace.id,
           name: workspace.title?.trim() || workspace.name,
           projectId: workspace.projectId,
-          projectName: workspace.projectCustomName?.trim() || workspace.projectDisplayName,
+          projectName: workspace.projectCustomName?.trim() || workspace.projectDisplayName || (resolveTasksLanguage() === "zh" ? "无项目" : "No project"),
           projectKey: project?.projectKey || null,
           projectIcon: icon && icon.revision === (project?.projectIconRevision ?? null) ? icon.uri : null,
           folder: typeof workspace.workspaceDirectory === "string" ? pathTail(workspace.workspaceDirectory) : null,
@@ -4946,18 +5392,39 @@ function createStore(api: PaseoApi): TaskStore {
     const finishSnapshot = performanceLog.begin("board.snapshot");
     const cutoff = doneWindowMs(options.doneWindow);
     const now = Date.now();
-    const filteredCards = [...cards.values()].filter((card) => {
-      if (hiddenFromLanes(card)) return false;
-      if (!isHistoryLane(card.lane)) return true;
-      if (!options.includeDone || (card.lane === "archived" && !showArchived)) return false;
-      if (cutoff === null) return true;
-      // Done uses the card's own end: the daemon moves `updatedAt` whenever it loads the agent.
-      // Archived uses the archive time, so a later touch does not count as just archived.
-      const at = Date.parse(card.lane === "done" ? settledAt(card.timing) : archivedWindowAt(card));
-      return Number.isFinite(at) && now - at <= cutoff;
-    });
+    const filteredCards: TaskCard[] = [];
+    const extraProviderParents: TaskCard[] = [];
+    for (const card of cards.values()) {
+      if (hiddenFromLanes(card)) continue;
+      if (!isHistoryLane(card.lane)) {
+        filteredCards.push(card);
+        continue;
+      }
+      let visible = options.includeDone && (card.lane !== "archived" || showArchived);
+      if (visible && cutoff !== null) {
+        // Done uses the card's own end: the daemon moves `updatedAt` whenever it loads the agent.
+        // Archived uses the archive time, so a later touch does not count as just archived.
+        const at = Date.parse(card.lane === "done" ? settledAt(card.timing) : archivedWindowAt(card));
+        visible = Number.isFinite(at) && now - at <= cutoff;
+      }
+      if (visible) {
+        filteredCards.push(card);
+      } else if (card.lane !== "archived" && card.children.some((child) => {
+        if (child.kind !== "provider" || !child.lane) return false;
+        if (child.lane === "running" || child.lane === "review" || child.lane === "needs_input") return true;
+        if (child.lane === "archived" && showArchived) {
+          if (cutoff === null) return true;
+          const at = Date.parse(child.timing?.archivedAt ?? child.timing?.updatedAt ?? "");
+          return Number.isFinite(at) && now - at <= cutoff;
+        }
+        return false;
+      })) {
+        extraProviderParents.push(card);
+      }
+    }
     const visibleWorkspaceIds = new Set<string>();
     for (const { location } of filteredCards) if (location.workspaceId) visibleWorkspaceIds.add(location.workspaceId);
+    for (const { location } of extraProviderParents) if (location.workspaceId) visibleWorkspaceIds.add(location.workspaceId);
     const workspaceOptions = upsertWorkspacesOptions(cacheKey, visibleWorkspaceIds);
     const byId = new Map(filteredCards.map((card) => [card.id, card]));
     // Hidden descendants still need their actual cards for Stop and nested task details.
@@ -4981,7 +5448,7 @@ function createStore(api: PaseoApi): TaskStore {
         hasMore: paged && Boolean(doneCursor) && !tailOld,
         // Search can hide every loaded card; paging must not replace that empty list with skeletons.
         initialLoading,
-        loading: initialLoading || (paged && loadingDone),
+        loading: initialLoading || (paged && loadingDone !== null),
       };
     });
     // Every enabled provider, then any other a card was run with (one disabled since).
@@ -4995,7 +5462,7 @@ function createStore(api: PaseoApi): TaskStore {
         if (key && !labelsByKey.has(key)) labelsByKey.set(key, { name, color: fallbackLabelColor(name) });
       }
     }
-    for (const card of filteredCards) {
+    for (const card of [...filteredCards, ...extraProviderParents]) {
       if (!providersById.has(card.provider)) providersById.set(card.provider, card.providerLabel);
       for (const label of card.labels) {
         const key = labelKey(label.name);
@@ -5013,6 +5480,9 @@ function createStore(api: PaseoApi): TaskStore {
       lanes,
       counts,
       byId,
+      ...(extraProviderParents.length > 0 ? { extraProviderParents } : null),
+      historyWindowMs: cutoff,
+      showArchived,
       workspaces: workspaceOptions,
       providers: [...providersById].map(([id, label]) => ({ id, label })).sort((a, b) => compareText(a.label, b.label)),
       labels: [...labelsByKey.values()].sort((a, b) => compareText(a.name, b.name)),
@@ -5033,6 +5503,8 @@ function createStore(api: PaseoApi): TaskStore {
       refreshParent,
       refreshReads,
       refreshUnreads,
+      refreshSubagentArchives,
+      refreshMarks,
       requestProjectIcon,
     };
     snapshotCaches.push({ key: cacheKey, snapshot });
@@ -5141,12 +5613,12 @@ function createStore(api: PaseoApi): TaskStore {
     });
   }
 
-  function loadMoreSearch(current: () => boolean) {
+  function loadMoreSearch(current: (failed?: boolean) => boolean) {
     loadMoreDone("all", current);
   }
 
-  function loadMoreDone(window: DoneWindow, current?: () => boolean) {
-    if (loadingDone || doneReloading || doneRefreshRun === doneRun || !doneCursor || doneConsumers === 0) return;
+  function loadMoreDone(window: DoneWindow, current?: (failed?: boolean) => boolean) {
+    if (loadingDone || !doneReady || doneReloading || doneRefreshRun === doneRun || !doneCursor || doneConsumers === 0) return;
     const cutoff = doneWindowMs(window);
     const tailTime = doneTailAt ? Date.parse(doneTailAt) : Number.NaN;
     if (cutoff !== null && Number.isFinite(tailTime) && Date.now() - tailTime > cutoff) return;
@@ -5154,14 +5626,15 @@ function createStore(api: PaseoApi): TaskStore {
     const run: Run = { generation, tier: "done", tierRun: doneRun };
     const asked = recordClock;
     const snapshotAsked = doneSnapshots;
-    loadingDone = true;
+    const request = {};
+    loadingDone = request;
     notify();
     void listAgents("agents.list.loadMore", {
       filter: doneFilter(),
       sort: [{ key: "updated_at", direction: "desc" }],
       page: { limit: PAGE_SIZE, cursor },
     }).then((result) => {
-      if (!isCurrent(run) || (current && !current())) return;
+      if (loadingDone !== request || !isCurrent(run) || (current && !current())) return;
       // The done list was read again from its first page since: this page follows the old one.
       if (doneSnapshots !== snapshotAsked) return;
       const key = `done-page-${cursor}`;
@@ -5182,21 +5655,23 @@ function createStore(api: PaseoApi): TaskStore {
           else { searchPages.keys.clear(); searchPages.cursor = doneCursor; searchPages.tail = doneTailAt; }
         }
         // The page and the end of its loading in one board update: each update draws every lane again.
-        loadingDone = false;
+        loadingDone = null;
         notify();
       });
     }).catch((caught: unknown) => {
+      if (loadingDone !== request) return;
       // A page of the old first page's chain failing says nothing about the list now.
       if (!isCurrent(run) || doneSnapshots !== snapshotAsked) return;
       // The client's hello flag or socket went away for a moment: the page is asked again on the next scroll, no notice.
       if (isBackgroundWorkspacesGate(caught) || isTransientConnectionLoss(caught)) return;
       if (!current) { subscriptionError(caught); return; }
-      if (!current()) return;
+      if (!current(true)) return;
       historyError = caught instanceof Error ? caught.message : String(caught);
       notify();
     }).finally(() => {
-      if (!isCurrent(run) || !loadingDone) return;
-      loadingDone = false;
+      // A subscriber may already have requested the next page during notify().
+      if (loadingDone !== request || !isCurrent(run)) return;
+      loadingDone = null;
       notify();
     });
   }
@@ -5217,21 +5692,66 @@ function createStore(api: PaseoApi): TaskStore {
     if (parentReads.size > 1) return;
     const run = generation;
     void Promise.resolve().then(() => {
-      const ids = [...parentReads];
-      parentReads.clear();
       if (run !== generation) return;
-      for (const parentId of ids) {
+      for (const parentId of parentReads) {
         if (entries.has(parentId)) continue;
-        // Active descendants keep a parent on the board even outside the done pages.
-        if (hasActiveBackgroundChildren(parentId)) void refreshParent(parentId).catch(subscriptionError);
-        else resolveParent(parentId);
+        const read = latestParentReads.get(parentId);
+        if (read?.pending) {
+          read.childUpdated = true;
+          continue;
+        }
+        queuedParents.add(parentId);
+        // The running worker itself is hidden until its parent reaches the board.
+        if (hasActiveBackgroundChildren(parentId)) urgentParents.add(parentId);
       }
+      parentReads.clear();
+      drainParents();
     });
   }
 
   function resolveParent(id: string) {
     if (resolvedParents.has(id)) return;
-    refreshParent(id).catch(subscriptionError);
+    queuedParents.add(id);
+    requestedParents.add(id);
+    drainParents();
+  }
+
+  // A remove can require a final check even after the parent has landed on the board.
+  function queueParentFollowUp(id: string, attempt: number) {
+    parentFollowUps.set(id, attempt);
+    queuedParents.add(id);
+    if (hasActiveBackgroundChildren(id)) urgentParents.add(id);
+    drainParents();
+  }
+
+  /** Keep one of four slots free for running workers. Details precede history. */
+  function drainParents() {
+    const run = generation;
+    while (activeParents < 4 && queuedParents.size) {
+      const followUp = parentFollowUps.keys().next().value;
+      const urgent = followUp && hasActiveBackgroundChildren(followUp) ? followUp : urgentParents.values().next().value;
+      if (urgent && !hasActiveBackgroundChildren(urgent)) {
+        urgentParents.delete(urgent);
+        continue;
+      }
+      if (!urgent && activeParents >= 3) return;
+      const id = urgent ?? followUp ?? requestedParents.values().next().value ?? queuedParents.values().next().value!;
+      const attempt = parentFollowUps.get(id);
+      const fromChild = !requestedParents.has(id) && attempt === undefined;
+      // A search page may have been released while the read waited for a slot.
+      const released = fromChild && !childrenByParent.has(id) && !originChildrenByParent.has(id);
+      if (released || (attempt === undefined && entries.has(id)) || latestParentReads.get(id)?.pending) {
+        clearQueuedParent(id);
+        continue;
+      }
+      activeParents++;
+      void refreshParent(id, attempt, fromChild ? "child" : "requested").catch((error) => {
+        if (run === generation) subscriptionError(error);
+      }).finally(() => {
+        activeParents--;
+        drainParents();
+      });
+    }
   }
 
   function refreshReads(): void {
@@ -5241,6 +5761,15 @@ function createStore(api: PaseoApi): TaskStore {
   function refreshUnreads(): void {
     void readUnreads(generation);
   }
+
+  function refreshSubagentArchives(): void {
+    void readSubagentArchives(generation);
+  }
+
+  function refreshMarks(scope: "all" | "agent" | "subagent" = "all"): Promise<boolean> {
+    return readAllMarks(generation, scope);
+  }
+
 
   /**
    * The board opened this agent in Paseo: it was seen, so its unread mark
@@ -5266,8 +5795,10 @@ function createStore(api: PaseoApi): TaskStore {
       const left = (clearingUnreads.get(id) ?? 1) - 1;
       if (left > 0) clearingUnreads.set(id, left);
       else clearingUnreads.delete(id);
-      if (run === generation) void readUnreads(run);
+      if (run === generation) void readAgentMarks(run);
+
     };
+
     void Promise.resolve().then(() => clearer([id])).then(settle, settle);
   }
 
@@ -5289,12 +5820,33 @@ function createStore(api: PaseoApi): TaskStore {
     }, delay));
   }
 
-  function refreshParent(id: string, owedAttempt?: number): Promise<boolean | null> {
+  function clearQueuedParent(id: string) {
+    parentReads.delete(id);
+    queuedParents.delete(id);
+    requestedParents.delete(id);
+    urgentParents.delete(id);
+    parentFollowUps.delete(id);
+  }
+
+  function refreshParent(id: string, owedAttempt?: number, source: "explicit" | "child" | "requested" = "explicit"): Promise<boolean | null> {
+    const fromChild = source === "child";
+    clearQueuedParent(id);
     if (!resolvedParents.has(id)) resolvedParents.set(id, { title: null, archived: null });
     const run = generation;
     const asked = recordClock;
-    const read = { asked, pending: true };
+    const read = { asked, pending: true, childUpdated: false };
     latestParentReads.set(id, read);
+
+    function rereadChangedParent() {
+      // An explicit refresh needs its answer. A finished worker must give up the reserved slot.
+      if (source === "explicit" || hasActiveBackgroundChildren(id)) return refreshParent(id, owedAttempt, source);
+      queuedParents.add(id);
+      if (owedAttempt !== undefined) parentFollowUps.set(id, owedAttempt);
+      else if (fromChild) resolvedParents.delete(id);
+      else requestedParents.add(id);
+      return null;
+    }
+
     return performanceLog.measure("agents.refresh.parent", () => api.agents.ref(id).refresh()).then((result) => {
       read.pending = false;
       const archived = result ? isArchived(result.agent) : null;
@@ -5306,7 +5858,11 @@ function createStore(api: PaseoApi): TaskStore {
       // a remove while this read was out). With no record, what it is now is
       // read again.
       if (changedSince(id, asked)) {
-        if (!entries.has(id)) return refreshParent(id, owedAttempt);
+        if (!entries.has(id) && (!fromChild || childrenByParent.has(id) || originChildrenByParent.has(id))) {
+          return rereadChangedParent();
+        }
+        // Releasing the last child invalidated this read. A later search must read it again.
+        if (!entries.has(id)) resolvedParents.delete(id);
         endChasesIfIdle(id);
         return archived;
       }
@@ -5324,22 +5880,30 @@ function createStore(api: PaseoApi): TaskStore {
         if (!result) parentReads.delete(id);
         notify();
       }
-      if (owed) void refreshParent(id, 0).catch(subscriptionError);
+      if (owed && run === generation && latestParentReads.get(id) === read) queueParentFollowUp(id, 0);
       return archived;
     }, (caught: unknown) => {
       read.pending = false;
       if (owedAttempt === undefined) {
-        if (run === generation) endChasesIfIdle(id);
+        if (run === generation) {
+          endChasesIfIdle(id);
+          // A running child asked again while this read was in flight.
+          if (latestParentReads.get(id) === read) {
+            // Details ask again on every notification. Keep the failed lookup while shown.
+            if (fromChild && !childrenByParent.has(id) && !originChildrenByParent.has(id)) resolvedParents.delete(id);
+            if (read.childUpdated && hasActiveBackgroundChildren(id)) queueParentRead(id);
+          }
+        }
         throw caught;
       }
       if (run !== generation || latestParentReads.get(id) !== read) return null;
       if (changedSince(id, asked)) {
-        if (!entries.has(id)) return refreshParent(id, owedAttempt);
+        if (!entries.has(id)) return rereadChangedParent();
         endChasesIfIdle(id);
         return null;
       }
       retryParentRead(id, `parent:${id}`, caught, owedAttempt, () => {
-        if (latestParentReads.get(id) === read && !changedSince(id, asked)) void refreshParent(id, owedAttempt + 1).catch(subscriptionError);
+        if (latestParentReads.get(id) === read && !changedSince(id, asked)) queueParentFollowUp(id, owedAttempt + 1);
       });
       return null;
     });
@@ -5537,7 +6101,7 @@ function createStore(api: PaseoApi): TaskStore {
       const session = searchPages;
       const regularPages = pages - (session?.keys.size ?? 0);
       // A page in flight belongs to the old run; the pages are read again below.
-      loadingDone = false;
+      loadingDone = null;
       doneRefreshRun = doneRun;
       notify();
       let first: PaseoAgentListResult | null = null;
@@ -5661,6 +6225,8 @@ function createStore(api: PaseoApi): TaskStore {
     refreshParent,
     refreshReads,
     refreshUnreads,
+    refreshSubagentArchives,
+    refreshMarks,
     openedAgent,
     requestProjectIcon,
   };

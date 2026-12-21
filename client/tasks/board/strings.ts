@@ -102,6 +102,7 @@ const en = {
   },
   keys: { move: "Move", lane: "Lane", open: "Open", space: "Space", preview: "Preview", search: "Search" },
   collapse: "Collapse lane",
+  collapseTip: "Double-click blank area to collapse",
   expand: "Expand lane",
   emptyLanes: { collapse: "Collapse empty lanes", expand: "Expand empty lanes" },
   loadMore: "Load more",
@@ -151,7 +152,11 @@ const en = {
     saveFailed: "Couldn't save the archived lane setting",
     /** A toast when an archived task is asked to open: Paseo would show another tab. */
     cannotOpen: "Unarchive this task to open it in Paseo",
+    /** Notice when an archived card is outside the active history window. */
+    outsideWindow: "Outside the current time range",
+    showAllHistory: "Show all time",
   },
+
   emptyGroups: {
     /** The round switch's name, in the filter bar and the phone and narrow board headers. */
     row: "Show all",
@@ -307,6 +312,7 @@ const zh: typeof en = {
   },
   keys: { move: "移动", lane: "换列", open: "打开", space: "空格", preview: "预览", search: "搜索" },
   collapse: "折叠此列",
+  collapseTip: "双击空白区域可以折叠",
   expand: "展开此列",
   emptyLanes: { collapse: "折叠空泳道", expand: "展开空泳道" },
   loadMore: "加载更多",
@@ -345,7 +351,10 @@ const zh: typeof en = {
     row: "显示已归档泳道",
     saveFailed: "已归档泳道的设置没有保存成功",
     cannotOpen: "已归档的任务需要先取消归档，才能在 Paseo 中打开",
+    outsideWindow: "不在当前时间范围内",
+    showAllHistory: "显示全部时间",
   },
+
   emptyGroups: {
     row: "显示全部",
     show: "显示空分组",

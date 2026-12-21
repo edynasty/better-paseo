@@ -26,7 +26,8 @@ import { EdgeActionBar, StatusIcon, TaskDetailCards, createDetailChrome, request
 import { BoardTips } from "../cards/card-hints";
 import { cardStrings } from "../cards/strings";
 import { ActionPressable } from "../cards/action-pressable";
-import { LANE_STATUS, hostKeyOf, isHistoryLane, remoteCard, searchMessageKey, taskKey, turnRunning, type TaskHost, type LaneId, type LaneModel, type TaskCard } from "../model";
+import { LANE_STATUS, hostKeyOf, isHistoryLane, readKey, remoteCard, searchMessageKey, taskKey, turnRunning, type TaskHost, type LaneId, type LaneModel, type TaskCard } from "../model";
+
 
 import { activeStopChildren } from "../actions/stop-targets";
 import { useReducedMotion } from "../../ui/use-reduced-motion";
@@ -284,6 +285,8 @@ export function PhoneBoard(props: {
       onCancelStop: base.onCancelStop,
       onRead: base.onRead ? guard(base.onRead) : undefined,
       onUnread: base.onUnread ? guard(base.onUnread) : undefined,
+      onSubagentArchive: base.onSubagentArchive ? guard(base.onSubagentArchive) : undefined,
+      onSubagentUnarchive: base.onSubagentUnarchive ? guard(base.onSubagentUnarchive) : undefined,
       onUnarchive: base.onUnarchive ? guard(base.onUnarchive) : undefined,
       onArchive: base.onArchive ? guard(base.onArchive) : undefined,
       onFilter: base.onFilter,
@@ -783,8 +786,9 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
         <TaskDetailCards
           key={searchMessageKey(card)}
           chat={chat}
-          // Translation reads the agent on this plugin's server's daemon: not another host's.
-          translationAgentId={remoteCard(card) ? undefined : card.subagent ? card.parent?.id : card.id}
+          // Translation runs through this plugin's server (free service or the configured endpoint)
+          // and does not read the card's daemon, so another host's card translates too.
+          translationAgentId={card.subagent ? card.parent?.id ?? card.id : card.id}
           searchQuery={board.params.query}
           card={card}
           theme={theme}
@@ -817,10 +821,10 @@ function DetailsSheetBodyView(props: DetailsSheetBodyProps) {
           lastMessage={lastMessage}
           questionContext={questionContext}
           sessionTokens={sessionTokens}
-          unarchive={board.unarchive.availableOn(card.host) ? board.unarchive : null}
-          archive={board.archive}
-          markRead={local && board.read.available ? board.read : null}
-          markUnread={local ? board.unread ?? null : null}
+          unarchive={card.subagent ? (local ? { pending: () => board.subagentArchive.pending(readKey(card)), press: () => board.subagentArchive.unarchive(card) } : null) : (board.unarchive.availableOn(card.host) ? board.unarchive : null)}
+          archive={card.subagent ? (local ? { pending: () => board.subagentArchive.pending(readKey(card)) || board.read.pending(readKey(card)) || (board.unread?.pending(readKey(card)) ?? false), press: () => board.subagentArchive.archive(card) } : null) : board.archive}
+          markRead={local && board.read.available ? (card.subagent ? { pending: (key) => board.read.pending(key) || board.subagentArchive.pending(key), press: board.read.press } : board.read) : null}
+          markUnread={local ? (card.subagent && board.unread ? { pending: (key) => board.unread.pending(key) || board.subagentArchive.pending(key), press: board.unread.press } : board.unread ?? null) : null}
           onScrollEdge={noteEdge}
         />
         </TranslationSettingsParentCloseContext.Provider>
@@ -852,10 +856,10 @@ function DetailsSheetFooter(props: Pick<DetailsSheetBodyProps, "card" | "board" 
         stop={stop}
         permissionButtons={board.buttonsFor(card)}
         onPermission={onPermission}
-        unarchive={board.unarchive.availableOn(card.host) ? board.unarchive : null}
-        archive={board.archive}
-        markRead={local && board.read.available ? board.read : null}
-        markUnread={local ? board.unread ?? null : null}
+        unarchive={card.subagent ? (local ? { pending: () => board.subagentArchive.pending(readKey(card)), press: () => board.subagentArchive.unarchive(card) } : null) : (board.unarchive.availableOn(card.host) ? board.unarchive : null)}
+        archive={card.subagent ? (local ? { pending: () => board.subagentArchive.pending(readKey(card)) || board.read.pending(readKey(card)) || (board.unread?.pending(readKey(card)) ?? false), press: () => board.subagentArchive.archive(card) } : null) : board.archive}
+        markRead={local && board.read.available ? (card.subagent ? { pending: (key) => board.read.pending(key) || board.subagentArchive.pending(key), press: board.read.press } : board.read) : null}
+        markUnread={local ? (card.subagent && board.unread ? { pending: (key) => board.unread.pending(key) || board.subagentArchive.pending(key), press: board.unread.press } : board.unread ?? null) : null}
       />;
 }
 

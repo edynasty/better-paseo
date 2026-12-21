@@ -7,13 +7,25 @@ import { describe, expect, it } from "vitest";
 import type { Tokens } from "../../client/vendor/marked";
 import { lexBlock } from "../../client/components/markdown/lex";
 import { isImagePath } from "../../client/image-file";
-import { replyImagePaths, localImagePath, localPath, resolveLocalLink, splitLocalImages } from "../../client/components/markdown/render/local-path";
+import { localDestination, fileLocation, replyImagePaths, localImagePath, localPath, resolveLocalLink, splitLocalImages } from "../../client/components/markdown/render/local-path";
 
 function paragraphTokens(markdown: string) {
   const [block] = lexBlock(markdown);
   expect(block?.type).toBe("paragraph");
   return (block as Tokens.Paragraph).tokens;
 }
+
+describe("sandbox links", () => {
+  it("decodes absolute file links, line ranges and images", () => {
+    expect(fileLocation(localPath("sandbox:/tmp/a%20b.ts#L3-L5")!)).toEqual({
+      path: "/tmp/a b.ts", lines: { lineStart: 3, lineEnd: 5 },
+    });
+    expect(localImagePath("sandbox:/tmp/shot.png")).toBe("/tmp/shot.png");
+  });
+
+  it.each(["sandbox:relative", "sandbox://host/share", "sandbox:/%2Fhost/share", "sandbox:/%5Chost/share",
+    "sandbox:/%3F%3F/device", "sandbox:/tmp/%zz"])("rejects %s", (url) => expect(localPath(url)).toBeNull());
+});
 
 describe("localImagePath", () => {
   it("reads the path out of a file address, decoding what the daemon encoded", () => {
@@ -144,4 +156,11 @@ it("normalizes slash-prefixed drive links only for Windows workspaces", () => {
   expect(resolveLocalLink("/D:/demo/report.html", "C:\\work")).toBe("D:/demo/report.html");
   expect(resolveLocalLink("/D:/demo/report.html", "/repo")).toBe("/D:/demo/report.html");
   expect(resolveLocalLink("/D:/demo/report.html", "C:/work")).toBe("D:/demo/report.html");
+});
+
+it("splits Markdown headings before decoding literal hashes", () => {
+  expect(localDestination("guide.md#ws-%E9%80%9A%E7%9F%A5")).toEqual({ path: "guide.md", anchor: "ws-通知" });
+  expect(localDestination("/docs/a.md%23b.md")).toEqual({ path: "/docs/a.md#b.md" });
+  expect(localDestination("/docs/a.md#L12")).toEqual({ path: "/docs/a.md#L12" });
+  expect(localDestination("https://example.com/a.md#here")).toBeNull();
 });

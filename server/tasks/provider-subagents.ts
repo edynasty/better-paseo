@@ -206,49 +206,97 @@ export function hasHostDaemon(): boolean {
   }
 }
 
-/**
- * A short-lived client of this host's daemon, built from the host's own
- * packages so it speaks the daemon's protocol version. The plugin process
- * runs from `@getpaseo/server`'s `plugin-process.js`, so its dependencies
- * resolve from there; the daemon's address and local credential come from
- * `PASEO_HOME`, as the CLI finds them. Null where any of it is missing.
- */
-export async function connectHostDaemon(clientId = "cid_better_paseo_tasks"): Promise<HostDaemon | null> {
-  const entry = process.argv[1];
-  if (!entry) return null;
-  try {
-    const require = createRequire(entry);
-    const load = (id: string) => import(pathToFileURL(require.resolve(id)).href);
-    const [clientModule, control, ws] = await Promise.all(HOST_MODULES.map(load));
-    const home: string = process.env.PASEO_HOME || control.resolvePaseoHome(process.env);
-    const listen = (await control.readDaemonInstance(home))?.listen;
-    if (typeof listen !== "string" || !listen.trim()) return null;
-    const target = socketTarget(listen.trim());
+/** Use the host's own SDK so the transport and protocol match its daemon. */
+async function openHostClient(clientId: string, forWorkspaceApi = false) {
+  const require = createRequire(process.argv[1]!);
+  const load = (id: string) => import(pathToFileURL(require.resolve(id)).href);
+  const control = await load("@getpaseo/server/daemon-control");
+  const home: string = process.env.PASEO_HOME || control.resolvePaseoHome(process.env);
+  const instance = await control.readDaemonInstance(home);
+  const config = { clientId, clientType: "cli", connectTimeoutMs: 10_000, reconnect: { enabled: forWorkspaceApi } };
+  const create = async () => {
+    if (instance?.ownerEndpoint) {
+      const { createHostClient } = await load("@getpaseo/client/node");
+      return createHostClient(instance.ownerEndpoint, {
+        ...config, capabilities: { projectless_workspaces: true, workspace_archive_warnings: true },
+      });
+    }
+    if (forWorkspaceApi) return null;
+    // Before 0.22 the CLI connected to the public listener with a local credential.
+    const listen = instance?.listen;
+    const target = typeof listen === "string" && socketTarget(listen.trim());
     if (!target) return null;
+    const [clientModule, ws] = await Promise.all([load(HOST_MODULES[0]), load("ws")]);
     const WebSocket = ws.default ?? ws.WebSocket;
-    const client = new clientModule.DaemonClient({
-      url: target.url,
-      clientId,
-      clientType: "cli",
+    return new clientModule.DaemonClient({
+      ...config, url: target.url,
       localCredential: () => control.readLocalCredentialForTarget(home, listen) ?? undefined,
-      connectTimeoutMs: 10_000,
-      webSocketFactory: (url: string, config?: { headers?: Record<string, string>; protocols?: string | string[] }) =>
-        new WebSocket(url, config?.protocols, {
-          headers: config?.headers,
+      webSocketFactory: (url: string, options?: { headers?: Record<string, string>; protocols?: string | string[] }) =>
+        new WebSocket(url, options?.protocols, {
+          headers: options?.headers,
           ...(target.socketPath ? { socketPath: target.socketPath } : {}),
         }),
-      reconnect: { enabled: false },
     });
-    try {
-      await client.connect();
-    } catch {
-      await client.close().catch(() => {});
-      return null;
-    }
-    return client as HostDaemon;
-  } catch {
+  };
+  const client = await create();
+  if (!client) return null;
+  try {
+    await client.connect();
+    return client;
+  } catch (error) {
+    await client.close().catch(() => {});
+    throw error;
+  }
+}
+
+export async function connectHostDaemon(clientId = "cid_better_paseo_tasks"): Promise<HostDaemon | null> {
+  if (!process.argv[1]) return null;
+  try {
+    return await openHostClient(clientId);
+  } catch (error) {
+    console.error(`[better-paseo] daemon connection failed: ${error instanceof Error ? error.message : String(error)}`);
     return null;
   }
+}
+
+// The embedded plugin session does not opt in to projectless workspaces in 0.22.
+// Share one opted-in API for reads, watches and helper lifetimes. Older hosts use
+// their embedded API and never open a second session.
+async function openWorkspaceSession() {
+  const client = await openHostClient("cid_better_paseo_workspaces", true);
+  if (!client) return null;
+  try {
+    const require = createRequire(process.argv[1]!);
+    const { createPaseoApi } = await import(pathToFileURL(require.resolve("@getpaseo/client")).href);
+    const api: PaseoApi = createPaseoApi(client);
+    return { api, async close() { try { await api.dispose(); } finally { await client.close(); } } };
+  } catch (error) {
+    await client.close();
+    throw error;
+  }
+}
+
+let session: ReturnType<typeof openWorkspaceSession> | undefined;
+
+export async function withWorkspaceApi<T>(paseo: PaseoApi, run: (api: PaseoApi) => T | Promise<T>): Promise<T> {
+  if (!session) {
+    if (!hasHostDaemon()) return run(paseo);
+    session = openWorkspaceSession().catch((error) => {
+      session = undefined;
+      throw error;
+    });
+  }
+  return run((await session)?.api ?? paseo);
+}
+
+export function workspaceApi(paseo: PaseoApi) {
+  return withWorkspaceApi(paseo, (api) => api);
+}
+
+export function closeWorkspaceSession() {
+  const pending = session;
+  session = undefined;
+  void pending?.then((value) => value?.close()).catch((error) => console.error("[better-paseo] workspace session close failed", error));
 }
 
 /** The daemon's `listen` as a WebSocket URL: "127.0.0.1:6767" or a unix socket path. */
@@ -347,7 +395,12 @@ export function createSubagentWatch(
   let nextRefreshAt = Number.NEGATIVE_INFINITY;
   let retryDelay = RESEED_WITHOUT_FEED_MS;
   let hasListedParent = false;
+  /** True once at least one full seed scan has discovered parents and drained `pending` to empty. */
+  let initialScanComplete = false;
+  /** Parents whose subagent list has been fetched cleanly during the current generation. */
+  const scannedParents = new Set<string>();
   const loadedQueue = new Map<string, ReplayHint>();
+
   async function refresh(loaded: Map<string, ReplayHint>, expected: number): Promise<boolean> {
     const startedAt = now();
     const scan = seedScan ?? (feed ? null : (seedScan = { pending: null }));
@@ -393,13 +446,16 @@ export function createSubagentWatch(
         if (!current()) return false;
         registry.replaceParent(id, subagents, startedAt);
         hasListedParent = true;
+        scannedParents.add(id);
         return true;
       }, now, deadline);
       if (expected !== generation) return false;
       for (const id of completed) {
         if (loadedQueue.get(id) === loaded.get(id)) loadedQueue.delete(id);
         pending?.delete(id);
+        scannedParents.add(id);
       }
+
       for (const id of failed) {
         // Let the rest of the scan advance before retrying a failed parent.
         const scope = pending?.get(id);
@@ -413,8 +469,12 @@ export function createSubagentWatch(
           loadedQueue.set(id, hint);
         }
       }
-      if (scan && seedScan === scan && pending?.size === 0) seedScan = null;
+      if (scan && seedScan === scan && pending?.size === 0) {
+        seedScan = null;
+        initialScanComplete = true;
+      }
       return now() < deadline && (failed.length === 0 || completed.length > 0);
+
     } catch {
       return false;
     } finally {
@@ -496,8 +556,21 @@ export function createSubagentWatch(
         seedScan = { pending: null };
       }
     },
+    /**
+     * Whether `parentAgentId` is known to have been fully covered by the registry:
+     * true when an initial full seed scan has finished (even with 0 parents) or when that
+     * specific parent was already listed and is not queued for reload/retry.
+     */
+    parentSeeded(parentAgentId: string): boolean {
+      if (loadedQueue.has(parentAgentId)) return false;
+      if (seedScan?.pending?.has(parentAgentId)) return false;
+      if (scannedParents.has(parentAgentId)) return true;
+      return initialScanComplete && seedScan === null;
+    },
+
     /** The registry for a board; the first request waits for the first seed. */
     async read(paseo: PaseoApi | undefined, since?: string) {
+
       const expected = generation;
       await this.ensure(paseo);
       if (!starting || expected !== generation) return registry.read(since);
@@ -546,16 +619,23 @@ export function createSubagentWatch(
       nextRefreshAt = Number.NEGATIVE_INFINITY;
       retryDelay = RESEED_WITHOUT_FEED_MS;
       hasListedParent = false;
+      initialScanComplete = false;
+      scannedParents.clear();
       loadedQueue.clear();
       registry.clear?.();
     },
     dropParent(parentAgentId: string): void {
       loadedQueue.delete(parentAgentId);
+      scannedParents.delete(parentAgentId);
       const pending = seedScan?.pending;
-      if (pending?.delete(parentAgentId) && pending.size === 0) seedScan = null;
+      if (pending?.delete(parentAgentId) && pending.size === 0) {
+        seedScan = null;
+        initialScanComplete = true;
+      }
       registry.dropParent(parentAgentId);
     },
+
   };
 }
 
-export type SubagentWatch = ReturnType<typeof createSubagentWatch>;
+export type SubagentWatch = Omit<ReturnType<typeof createSubagentWatch>, "parentSeeded"> & { parentSeeded?: (parentAgentId: string) => boolean };

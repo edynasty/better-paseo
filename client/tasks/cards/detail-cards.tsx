@@ -960,7 +960,7 @@ function DetailHeader(props: Inner & { hideStatus?: boolean }) {
       glyph={(color, size) => <UnreadIcon size={size} color={color} />}
       look="unread"
       label={cardText.markUnread}
-      busy={unread.pending(card.id)}
+      busy={unread.pending(readKey(card))}
       height={m.button}
       font={m.font}
       tokens={tokens}
@@ -2168,7 +2168,8 @@ function TimelineTextBody(props: Inner & {
   const bridgeExpanded = bridgeHit ? !(bridgeSearchFold.query === query && bridgeSearchFold.closed) : bridgeOpen;
   if (!first) return null;
   const tabletSidebar = props.touch === true && props.tabs === true && Math.min(window.width, window.height) >= DETAILS_BREAKPOINTS.drawerEnter;
-  const font = Math.round(prose.typography.content.size * (tabletSidebar ? 1 : 0.9) * adjustment);
+  const androidPhoneSheet = Platform.OS === "android" && props.sheetEdge;
+  const font = Math.round(prose.typography.content.size * (tabletSidebar || androidPhoneSheet ? 1 : 0.9) * adjustment);
   const line = variantMetrics(preferences.markdownVariant, font, props.touch === true).bodyLineHeight;
   const small = F.sm;
   const prompt = first.prompt;
@@ -2619,7 +2620,7 @@ export function DetailActionBar(props: {
               glyph={(color, size) => <UnreadIcon size={size} color={color} />}
               look="unread"
               label={cardText.markUnread}
-              busy={unread.pending(card.id)}
+              busy={unread.pending(readKey(card))}
               grow={!ownOpen && !parentOpens}
               onPress={() => unread.press(card)}
               testID="detail-bar-unread"
@@ -2638,10 +2639,6 @@ export function DetailActionBar(props: {
               disabled={!!taskOperationIssue(card, "archive")}
             />
           ) : null}
-          {parentOpens ? (
-            pairedOpen && !ownOpen ? null : <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} icon="CornerLeftUp" label={cardText.openParent} grow={pairedOpen ? false : undefined} onPress={() => openParentOf(card, onOpen)} testID="detail-bar-open-parent" />
-          ) : null}
-          {ownOpen && !pairedOpen ? <OpenBarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} arrow tabHint={tabHint} label={openText} onPress={open} testID="detail-bar-open" /> : null}
           {unarchive ? (() => {
             const block = remoteUnarchiveBlocked(card);
             const tip = block === "archived" ? cardText.details.unarchiveSwitchHost : block === "missing_workspace" ? cardText.details.unarchiveSwitchHostGeneric : undefined;
@@ -2652,12 +2649,17 @@ export function DetailActionBar(props: {
                 label={cardText.details.unarchive}
                 tip={tip}
                 busy={unarchive.pending(card.id, card.host)}
+                grow={!ownOpen && !parentOpens}
                 onPress={() => pressOnHost(card.id, card, unarchive.press)}
                 testID="detail-bar-unarchive"
                 disabled={block !== null || !!taskOperationIssue(card, "unarchive")}
               />
             );
           })() : null}
+          {parentOpens ? (
+            pairedOpen && !ownOpen ? null : <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} icon="CornerLeftUp" label={cardText.openParent} grow={pairedOpen ? false : undefined} onPress={() => openParentOf(card, onOpen)} testID="detail-bar-open-parent" />
+          ) : null}
+          {ownOpen && !pairedOpen ? <OpenBarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} look="primary" keepLabel={false} arrow tabHint={tabHint} label={openText} onPress={open} testID="detail-bar-open" /> : null}
         </>
       )}
       {pairedOpen && props.onClose ? <SheetOpenClose tabHint={tabHint} tokens={tokens} sidebar={props.sidebar} smallTablet={props.smallTablet} openLabel={ownOpen ? openText : cardText.openParent} parent={!ownOpen} onOpen={ownOpen ? open : () => openParentOf(card, onOpen)} closeLabel={props.strings.close} onClose={props.onClose} /> : props.onClose ? <BarButton smallTablet={props.smallTablet} sidebar={props.sidebar} tokens={tokens} icon="X" label={props.strings.close} grow={false} onPress={props.onClose} testID="detail-bar-close" /> : null}
@@ -2689,10 +2691,11 @@ function readable(card: TaskCard, stop: string | null, read: DetailRead | null |
   return !stop && card.readable === true ? read ?? null : null;
 }
 
-/** A done task of our own, not a provider subagent: Mark unread is offered for it. */
+/** A done task of our own (including a local provider subagent): Mark unread is offered for it. */
 function unreadable(card: TaskCard): boolean {
-  return card.lane === "done" && !card.archived && !card.subagent;
+  return card.lane === "done" && !card.archived;
 }
+
 
 type TabHint = { card: TaskCard; text: string };
 

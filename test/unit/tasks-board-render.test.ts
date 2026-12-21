@@ -261,6 +261,7 @@ const DEFAULT_TASKS_SETTINGS = { ...STOCK_SETTINGS, enabled: true, board: { ...S
 import { resetEnhancerPreferences, updateEnhancerPreferences } from "../../client/preferences";
 import { questionDialogStore } from "../../client/tasks/actions/question-dialog";
 import { SidebarFileBleed } from "../../client/details/file-preview";
+import { SelectionTranslationScope } from "../../client/translation/ui";
 
 // The bars are memoized: a rendered instance's type is the component inside the memo.
 const DesktopFilterBar = (DesktopFilterBarMemo as unknown as { type: React.ComponentType }).type;
@@ -292,6 +293,7 @@ const sidebarThemeColors = (theme as { colors: { accent: string; border: string 
 
 let renderer: ReturnType<typeof TestRenderer.create> | undefined;
 const openAgent = vi.fn();
+const screenActions = { openScreen: vi.fn() };
 
 function screen(compact: boolean, params: Record<string, string> = {}, boardTheme: unknown = theme, setTitle?: (title: string | null) => void, safeAreaInsets?: { bottom: number }) {
   return React.createElement(TasksBoardScreen, {
@@ -301,6 +303,7 @@ function screen(compact: boolean, params: Record<string, string> = {}, boardThem
     host: { id: "host-1", label: "Local" },
     layout: { compact, platform: compact ? "ios" : "web" },
     navigation: { openAgent, openWorkspace: vi.fn() },
+    ...screenActions,
     params,
   } as React.ComponentProps<typeof TasksBoardScreen>);
 }
@@ -5505,7 +5508,7 @@ describe("Tasks board, desktop", () => {
   it("hides the jump without navigation", () => {
     act(() => {
       renderer = TestRenderer.create(
-        React.createElement(TasksBoardScreen, { theme, host: { id: "host-1", label: "Local" }, layout: { compact: false, platform: "web" }, params: {} }),
+        React.createElement(TasksBoardScreen, { ...screenActions, theme, host: { id: "host-1", label: "Local" }, layout: { compact: false, platform: "web" }, params: {} }),
       );
     });
     layOut(1600);
@@ -8772,6 +8775,42 @@ describe("Tasks board, phone", () => {
     }
   });
 
+  it.each([false, true])("offers translation for another host's card details (phone: %s)", async (phone) => {
+    const handle = (data as unknown as { __handle: { lanes: Record<string, { id: string; cards: TaskCard[] }>; byId: Map<string, TaskCard> } }).__handle;
+    const saved = { lanes: handle.lanes, byId: handle.byId };
+    const base = handle.byId.get("sample-running")!;
+    const remote: TaskCard = { ...base, id: "remote-translation", host: { id: "srv-studio", label: "Studio", local: false, online: true } };
+    const lane = handle.lanes[remote.lane]!;
+    handle.lanes = { ...handle.lanes, [remote.lane]: { ...lane, cards: [remote, ...lane.cards.filter((card) => card.id !== base.id)] } };
+    handle.byId = new Map(handle.byId).set(remote.id, remote);
+    const timeline = paseo.agents.ref().timeline;
+    const read = vi.spyOn(timeline, "refetch").mockResolvedValue({
+      error: null,
+      entries: [
+        { seqStart: 0, timestamp: "2026-10-20T11:40:00.000Z", item: { type: "user_message", text: "Please check" } },
+        { seqStart: 1, timestamp: "2026-10-20T11:50:00.000Z", item: { type: "assistant_message", text: "Here is the reply" } },
+      ],
+      epoch: "test", endCursor: null, window: { nextSeq: 2 },
+    } as never);
+    const ref = vi.spyOn(paseo.agents, "ref").mockReturnValue({ timeline } as never);
+    try {
+      (globalThis as { __rnMockOS?: string }).__rnMockOS = phone ? "ios" : "web";
+      await act(async () => { renderer = TestRenderer.create(screen(phone)); });
+      layOut(phone ? 390 : 1600);
+      const card = cards().find((node) => node.props.card.id === remote.id)!;
+      await act(async () => { card.props.onSelect(card.props.card); });
+      for (let i = 0; i < 5; i++) await act(async () => { await Promise.resolve(); await vi.advanceTimersByTimeAsync(0); });
+      expect(hostsById("detail-message-translate")).toHaveLength(1);
+      expect(renderer!.root.findByType(TaskDetailCards).props.translationAgentId).toBe(remote.id);
+      expect(renderer!.root.findAllByType(SelectionTranslationScope).some((node) => node.props.agentId === remote.id)).toBe(true);
+    } finally {
+      handle.lanes = saved.lanes;
+      handle.byId = saved.byId;
+      read.mockRestore();
+      ref.mockRestore();
+    }
+  });
+
   it("opens the details sheet on a card's tap instead of its tab", () => {
     act(() => {
       renderer = TestRenderer.create(screen(true));
@@ -10333,7 +10372,7 @@ describe("Tasks sidebar entry", () => {
 
   it("reports when the board's client cannot navigate", () => {
     const token = requestBoardOpen("host-1", "question-agent");
-    act(() => { renderer = TestRenderer.create(React.createElement(TasksBoardScreen, { theme, host: { id: "host-1", label: "Local" }, layout: { compact: true, platform: "ios" }, params: { openRequest: token } })); });
+    act(() => { renderer = TestRenderer.create(React.createElement(TasksBoardScreen, { ...screenActions, theme, host: { id: "host-1", label: "Local" }, layout: { compact: true, platform: "ios" }, params: { openRequest: token } })); });
     expect(host.toast).toHaveBeenCalledWith("Cannot open task: navigation is unavailable in this client");
     expect(openAgent).not.toHaveBeenCalled();
     expect(consumeBoardOpen("host-1", token)).toBeUndefined();
@@ -10345,7 +10384,7 @@ describe("Tasks sidebar entry", () => {
     try {
       const token = requestBoardOpen("host-1", "sample-done");
       await act(async () => {
-        renderer = TestRenderer.create(React.createElement(TasksBoardScreen, { theme, host: { id: "host-1", label: "Local" }, layout: { compact: true, platform: "ios" }, params: { openRequest: token }, navigation: { openAgent, openWorkspace: vi.fn() } } as never));
+        renderer = TestRenderer.create(React.createElement(TasksBoardScreen, { ...screenActions, theme, host: { id: "host-1", label: "Local" }, layout: { compact: true, platform: "ios" }, params: { openRequest: token }, navigation: { openAgent, openWorkspace: vi.fn() } } as never));
         await Promise.resolve();
       });
       expect(openAgent).toHaveBeenCalledWith({ agentId: "sample-done" });
@@ -10361,7 +10400,7 @@ describe("Tasks sidebar entry", () => {
     try {
       const token = requestBoardOpen("host-1", "remote-q", "studio");
       await act(async () => {
-        renderer = TestRenderer.create(React.createElement(TasksBoardScreen, { theme, host: { id: "host-1", label: "Local" }, layout: { compact: true, platform: "ios" }, params: { openRequest: token }, navigation: { openAgent, openWorkspace: vi.fn() } } as never));
+        renderer = TestRenderer.create(React.createElement(TasksBoardScreen, { ...screenActions, theme, host: { id: "host-1", label: "Local" }, layout: { compact: true, platform: "ios" }, params: { openRequest: token }, navigation: { openAgent, openWorkspace: vi.fn() } } as never));
         await Promise.resolve();
       });
       expect(openAgent).toHaveBeenCalledWith({ agentId: "remote-q", serverId: "studio" });
@@ -10592,7 +10631,7 @@ describe("Tasks sidebar entry", () => {
 });
 
 describe("Tasks Command Center item", () => {
-  it("opens the board with the last filters", async () => {
+  it("opens the board with the last filters", async ({ onTestFinished }) => {
     const items: { onSelect(context: unknown): void }[] = [];
     const noop = () => () => {};
     const client = {
@@ -10606,7 +10645,7 @@ describe("Tasks Command Center item", () => {
         return () => {};
       },
     };
-    contributeTasks(client as never);
+    onTestFinished(contributeTasks(client as never));
     for (let tick = 0; tick < 5; tick++) await Promise.resolve();
     rememberBoardParams("host-1", { ...EMPTY_PARAMS, query: "ring" });
     const openScreen = vi.fn();
@@ -11300,6 +11339,44 @@ describe("the host filter on the desktop bar", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(800); });
     act(() => hostButton()[0]!.props.onPress());
     expect(textOf(menuOption("Studio"))).toBe("Studio1");
+  });
+
+  it("blocks conflicting child writes while checking whether its parent can be marked read", async () => {
+    (globalThis as { __rnMockOS?: string }).__rnMockOS = "web";
+    const handle = (data as unknown as { __handle: data.TasksHandle }).__handle;
+    const parent = { ...handle.byId.get("sample-unread")!, readable: true };
+    const child: TaskCard = {
+      ...parent, id: "provider-child", lane: "done", status: "failed", readable: false, subagent: { subtitle: null },
+      parent: { id: parent.id, title: parent.title, missing: false, archived: false },
+    };
+    let hold = false;
+    let release!: () => void;
+    const writes = vi.fn();
+    host.rpc = async (name, input) => {
+      if (name === "tasks.capabilities") return { stop: true, read: true };
+      if (name === "tasks.availability") {
+        if (hold) await new Promise<void>((resolve) => { release = resolve; });
+        return { entries: (input as { agentIds: string[] }).agentIds.map(agentId => ({ agentId, availability: { issue: null, blocked: {} } })) };
+      }
+      if (name === "tasks.unread-subagent" || name === "tasks.archive-subagent" || name === "tasks.read") writes(name);
+      return { ok: false, error: "Test response" };
+    };
+    await act(async () => { renderer = TestRenderer.create(screen(false)); });
+    layOut(1600);
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    const board = () => renderer!.root.findByType(DesktopToolbar).props.board;
+    hold = true;
+    await act(async () => board().read.press(parent));
+    expect(release).toBeTypeOf("function");
+    await act(async () => {
+      board().unread.press(child);
+      board().subagentArchive.archive(child);
+    });
+    expect(writes).not.toHaveBeenCalled();
+    await act(async () => release());
+    expect(writes).toHaveBeenCalledWith("tasks.read");
+    await act(async () => board().unread.press(child));
+    expect(writes).toHaveBeenLastCalledWith("tasks.unread-subagent");
   });
 
   it("marks a provider failure read from details without looking for a daemon child", async () => {

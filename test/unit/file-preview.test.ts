@@ -216,6 +216,33 @@ describe("file links in the timeline", () => {
     React.createElement(PathContext.Provider, { value: { roots: [], cwd: "/repo", mode: "relative", foreign: true, remoteHostId: host } },
       React.createElement(MarkdownView, { text: "[Page](file:///repo/page.html) `internal/bridge/config.go` [Archive](/repo/app.zip)", tokens, variant: "document" })));
 
+  it("opens another host's task link in the task sidebar drawer through the bridge", async () => {
+    platform.__rnMockOS = "web";
+    state.hover = true;
+    updateEnhancerPreferences({ blockDetails: true });
+    state.read.mockResolvedValueOnce({ path: "/remote/report.md", text: "# Remote report\n\nBridge body", bytes: 28, error: null });
+    let taskPanel!: ReturnType<typeof TestRenderer.create>;
+    let remoteRow!: ReturnType<typeof TestRenderer.create>;
+    act(() => { taskPanel = TestRenderer.create(React.createElement(SidebarFilePanel, { taskId: "secondary\u0000remote-agent" }, React.createElement("SidebarChildren"))); });
+    try {
+      act(() => {
+        remoteRow = TestRenderer.create(
+          React.createElement(PathContext.Provider, { value: { roots: [], cwd: "/remote", mode: "relative", hostId: "secondary", agentId: "remote-agent" } },
+            React.createElement(BlockPlacementContext.Provider, { value: { agentId: "remote-agent", at: 1, kind: "activity" } },
+              React.createElement(MarkdownView, { text: "[报告](report.md)", tokens, variant: "document" }))));
+      });
+      const link = remoteRow.root.findAll((node) => node.props.accessibilityRole === "link" && node.props.accessibilityLabel === "/remote/report.md")[0]!;
+      await act(async () => { link.props.onPress(); });
+      expect(state.read).toHaveBeenCalledWith({ cwd: "/remote", path: "/remote/report.md" });
+      const panel = taskPanel.root.findAllByProps({ testID: "sidebar-file-panel" })[0]!;
+      expect(texts(panel)).toContain("Remote report");
+      expect(texts(panel)).toContain("Bridge body");
+    } finally {
+      act(() => remoteRow?.unmount());
+      act(() => taskPanel.unmount());
+    }
+  });
+
   it.each(["web", "ios", "android"])("previews HTML and code files on its task host on %s", async (os) => {
     platform.__rnMockOS = os;
     state.hover = os === "web";
@@ -312,6 +339,18 @@ describe("file links in the timeline", () => {
     await pressLink("/repo/internal/bridge/config.go");
     expect(state.remote).toHaveBeenCalledWith("secondary", { cwd: "/repo", path: "/repo/internal/bridge/config.go" });
     expect(texts(renderer!.root.findByProps({ testID: "sidebar-file-panel" }))).toContain("package bridge");
+  });
+
+  it.each(["plan", "absent"])("opens the sidebar at a Markdown heading or reports a missing one (%s)", async (anchor) => {
+    platform.__rnMockOS = "web";
+    state.hover = true;
+    act(() => { renderer = TestRenderer.create(React.createElement(SidebarFilePanel, { taskId: "first" },
+      React.createElement(MarkdownView, { text: `[Notes](/repo/notes.md#${anchor})`, tokens, variant: "document" }))); });
+    await pressLink("/repo/notes.md");
+    const panel = renderer!.root.findByProps({ testID: "sidebar-file-panel" });
+    expect(texts(panel)).toContain("Body text");
+    if (anchor === "plan") expect(panel.findByProps({ testID: "markdown-location" })).toBeTruthy();
+    else expect(texts(panel)).toContain("#absent");
   });
 
   it("opens sidebar files in place and discards the preview on a task switch", async () => {
@@ -880,6 +919,14 @@ describe("file links in the timeline", () => {
     );
     expect(readDetails("file-agent").openId).toBeNull();
     expect(reveal).not.toHaveBeenCalled();
+  });
+
+  it("opens a Markdown section beside the chat by its real heading line", async () => {
+    state.read.mockResolvedValueOnce({ path: "/repo/guide.md", text: "```md\n# WS 通知\n```\n\n### WS 通知\n", bytes: 48, error: null, inWorkspace: true });
+    renderChat("guide.md#ws-通知");
+    await pressLink("/repo/guide.md");
+    expect(state.open).toHaveBeenCalledWith("chat-workspace",
+      { panelId: "paseo/file", params: { path: "/repo/guide.md", lineStart: 5 } }, { placement: { type: "beside" } });
   });
 
   it.each(["", ":0", "#L20-L12"])("opens a workspace file without valid lines in the beside pane without line params (%s)", async (suffix) => {

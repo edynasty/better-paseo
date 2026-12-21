@@ -51,13 +51,61 @@ export const tasksStopRpc = defineRpc({
   output: z.object({ results: z.array(tasksStopResultSchema) }),
 });
 
-const providerFailure = z.object({ id: z.string().min(1), updatedAt: z.string().min(1) });
+const providerFailure = z.object({
+  id: z.string().min(1).max(256),
+  updatedAt: z.string().min(1).max(64).refine((value) => Number.isFinite(Date.parse(value)), "Invalid timestamp"),
+});
+
+const subagentRef = providerFailure.extend({ parentAgentId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/) });
 
 /** A provider task has no daemon attention of its own. Only acknowledge this occurrence. */
 export const tasksReadSubagentRpc = defineRpc({
   name: "tasks.read-subagent",
-  input: providerFailure.extend({ parentAgentId: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/) }),
+  input: subagentRef,
   output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Marks one finished provider subagent occurrence unread: moves its card back to review. */
+export const tasksUnreadSubagentRpc = defineRpc({
+  name: "tasks.unread-subagent",
+  input: subagentRef,
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Archives one finished provider subagent occurrence in the plugin's own mark store. */
+export const tasksArchiveSubagentRpc = defineRpc({
+  name: "tasks.archive-subagent",
+  input: subagentRef,
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Unarchives a provider subagent occurrence archived through `tasks.archive-subagent`. */
+export const tasksUnarchiveSubagentRpc = defineRpc({
+  name: "tasks.unarchive-subagent",
+  input: subagentRef,
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Provider subagent occurrences archived through `tasks.archive-subagent`, with when. */
+export const tasksSubagentArchivesRpc = defineRpc({
+  name: "tasks.subagent-archives",
+  input: z.object({}),
+  output: z.object({ archives: z.array(z.object({ agentId: z.string(), archivedAt: z.string() })) }),
+});
+
+/**
+ * Atomic snapshot of all provider subagent marks (read / unread / archive),
+ * stored in one record so mutually exclusive transitions never split across
+ * RPCs or crash boundaries.
+ */
+export const tasksSubagentMarksRpc = defineRpc({
+  name: "tasks.subagent-marks",
+  input: z.object({}),
+  output: z.object({
+    reads: z.array(z.object({ agentId: z.string(), readAt: z.string() })),
+    unreads: z.array(z.object({ agentId: z.string(), unreadAt: z.string() })),
+    archives: z.array(z.object({ agentId: z.string(), archivedAt: z.string() })),
+  }),
 });
 
 /**
@@ -86,7 +134,7 @@ export const tasksReadRpc = defineRpc({
  */
 export const tasksReadsRpc = defineRpc({
   name: "tasks.reads",
-  input: z.object({}),
+  input: z.object({ agentOnly: z.boolean().optional() }),
   output: z.object({ reads: z.array(z.object({ agentId: z.string(), readAt: z.string(), failureKeys: z.array(z.string()).optional() })) }),
 });
 
@@ -123,7 +171,7 @@ export const tasksUnreadClearRpc = defineRpc({
  */
 export const tasksUnreadsRpc = defineRpc({
   name: "tasks.unreads",
-  input: z.object({}),
+  input: z.object({ agentOnly: z.boolean().optional() }),
   output: z.object({ unreads: z.array(z.object({ agentId: z.string(), unreadAt: z.string() })) }),
 });
 
@@ -194,6 +242,17 @@ export const tasksParentOriginsRpc = defineRpc({
   name: "tasks.parent-origins",
   input: z.object({ since: z.string().optional() }),
   output: z.object({ version: z.string(), origins: z.array(parentOriginSchema).nullable() }),
+});
+
+/** Ordinary agent polling only. A failed field keeps its last snapshot on the client. */
+export const tasksSyncRpc = defineRpc({
+  name: "tasks.sync",
+  input: z.object({ originsSince: z.string().optional() }),
+  output: z.object({
+    reads: tasksReadsRpc.output.shape.reads.nullable(),
+    unreads: tasksUnreadsRpc.output.shape.unreads.nullable(),
+    origins: tasksParentOriginsRpc.output.nullable(),
+  }),
 });
 
 /** One row of a provider subagent's timeline, as far as the details read it: its kind, text and time. */

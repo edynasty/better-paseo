@@ -4,7 +4,8 @@ import TestRenderer, { act } from "react-test-renderer";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PaseoAgentListOptions, PaseoProject, PaseoProviderModelsResult } from "@getpaseo/client";
 import { activeStopChildren, stopTargets } from "../../client/tasks/actions/stop-targets";
-import { ATTENTION_CLEAR_HOLD_MS, LIST_RECOVERY_DELAYS_MS, START_IDLE_HOLD_MS, START_INIT_HOLD_MS, filterLanes, holdTasks, releaseTasksHolds, setLabelDefinitionsLoader, setTasksArchivedLane, setLastTurnLoader, setParentOriginsLoader, setProjectIconsLoader, setReadMarksLoader, setSubagentLoader, useTaskCounts, useTasks, withActiveSubtasks, type CountScope, withLastTurn, withReadMark, withSubagentCards, withSubagents, withUnreadMark, setUnreadMarksLoader, setUnreadClearer, openedTask, planTitle, type LastTurnLoader, type TasksHandle } from "../../client/tasks/data";
+import { ATTENTION_CLEAR_HOLD_MS, LIST_RECOVERY_DELAYS_MS, START_IDLE_HOLD_MS, START_INIT_HOLD_MS, filterLanes, holdTasks, releaseTasksHolds, setLabelDefinitionsLoader, setTasksArchivedLane, setLastTurnLoader, setParentOriginsLoader, setProjectIconsLoader, setReadMarksLoader, setSubagentArchiveMarksLoader, setSubagentLoader, setTasksSyncLoader, setSubagentMarksLoader, useTaskCounts, useTasks, withActiveSubtasks, type CountScope, withLastTurn, withReadMark, withSubagentCards, withSubagents, withUnreadMark, setUnreadMarksLoader, setUnreadClearer, openedTask, planTitle, type LastTurnLoader, type TasksHandle } from "../../client/tasks/data";
+
 import type { ProviderSubagent } from "../../shared/tasks-rpc";
 import { buildFilterOptions, shownFilterOptions } from "../../client/tasks/board/filter-options";
 import { EMPTY_PARAMS, toggleLabelItem } from "../../client/tasks/board/params";
@@ -17,7 +18,7 @@ import { at, createFakePaseo, makeAgent, makePlacement, makeWorkspace } from "./
 import "./helpers/quiet-renderer";
 import { claudeExitPlanRequest, codexPlanRequest, exitPlanPermission } from "./helpers/plan-request";
 
-const storeNotificationProbe = vi.hoisted(() => ({ enabled: false, count: 0, snapshots: [] as unknown[] }));
+const storeNotificationProbe = vi.hoisted(() => ({ onSnapshot: undefined as undefined | ((tasks: TasksHandle) => void), enabled: false, count: 0, snapshots: [] as unknown[] }));
 vi.mock("react", async (importOriginal) => {
   const react = await importOriginal<typeof import("react")>();
   const wrappedSubscriptions = new WeakMap<object, unknown>();
@@ -37,6 +38,7 @@ vi.mock("react", async (importOriginal) => {
             storeNotificationProbe.count += 1;
             storeNotificationProbe.snapshots.push(latestGets.get(subscribe)?.());
           }
+          storeNotificationProbe.onSnapshot?.(latestGets.get(subscribe)?.() as TasksHandle);
           onStoreChange();
         });
         wrappedSubscriptions.set(subscribe, wrapped);
@@ -125,10 +127,10 @@ async function settleWorkspaceCheck() {
   }
 }
 
-async function mountTasks(fake: Fake, doneWindow: "24h" | "7d" | "all" = "24h", includeDone = true) {
+async function mountTasks(fake: Fake, doneWindow: "24h" | "7d" | "all" = "24h", includeDone = true, includeArchived = false) {
   let current!: TasksHandle;
   function Probe() {
-    current = useTasks(fake.paseo, { doneWindow, includeDone });
+    current = useTasks(fake.paseo, { doneWindow, includeDone, includeArchived });
     return null;
   }
   let renderer!: Renderer;
@@ -138,6 +140,21 @@ async function mountTasks(fake: Fake, doneWindow: "24h" | "7d" | "all" = "24h", 
   });
   return { get current() { return current; }, renderer, unmount: () => act(() => renderer.unmount()) };
 }
+
+it("keeps projectless workspaces selectable without an empty project label", async () => {
+  const standalone = { ...workspace(), projectId: null, projectDisplayName: null, projectRootPath: null, projectKind: null };
+  const fake = createFakePaseo({ agents: [activeAgent("single", { status: "running" })],
+    workspaces: [standalone as unknown as ReturnType<typeof workspace>] });
+  const mounted = await mountTasks(fake);
+  try {
+    expect(mounted.current.workspaces).toContainEqual(expect.objectContaining({
+      id: "ws", projectId: null, projectName: expect.stringMatching(/^(No project|无项目)$/), projectIcon: null,
+    }));
+    expect(mounted.current.byId.get("single")?.lane).toBe("running");
+  } finally {
+    mounted.unmount();
+  }
+});
 
 it("does not let an older waiting snapshot keep a settled task running", async () => {
   const settled = { ...activeAgent("late", { status: "idle", updatedAt: recentIso(1_000) }), waitingOn: 0 };
@@ -2096,13 +2113,14 @@ describe("Tasks data store", () => {
       { agentId: "daemon-error", readAt: iso(prompt + 30_000) },
       { agentId: "prompted", readAt: iso(prompt + 30_000) },
     ]);
-    setReadMarksLoader(loader);
     const mounted = await mountTasks(fake, "all");
     try {
       expect(mounted.current.lanes.review.cards.map((card) => card.id).sort()).toEqual(["daemon-error", "kept-error", "prompted", "unread"]);
       expect(mounted.current.lanes.review.cards.every((card) => card.readable)).toBe(true);
       expect(mounted.current.lanes.running.cards.some((card) => card.readable)).toBe(false);
 
+      // Supply marks only after observing the board without them, independent of the initial poll.
+      setReadMarksLoader(loader);
       await act(async () => {
         mounted.current.refreshReads();
         for (let index = 0; index < 4; index += 1) await Promise.resolve();
@@ -2170,10 +2188,11 @@ describe("Tasks data store", () => {
       workspaces: [workspace()],
     });
     const loader = vi.fn(async () => [{ agentId: "finished", unreadAt: iso(prompt + 30_000) }]);
-    setUnreadMarksLoader(loader);
     const mounted = await mountTasks(fake, "all");
     try {
       expect(mounted.current.byId.get("finished")).toMatchObject({ lane: "done", status: "done" });
+      // Supply marks only after observing the board without them, independent of the initial poll.
+      setUnreadMarksLoader(loader);
       await act(async () => {
         mounted.current.refreshUnreads();
         for (let index = 0; index < 6; index += 1) await Promise.resolve();
@@ -8105,7 +8124,327 @@ describe("Tasks data store", () => {
         setSubagentLoader(null);
       }
     });
+
+    it("moves a finished provider subagent between done, review, and archived via unread and archive marks", async () => {
+      const doneSub = subagent("a", { status: "completed", updatedAt: "2026-10-22T09:18:55.000Z" });
+      const key = "parent/" + JSON.stringify([doneSub.id, doneSub.updatedAt]);
+      let unreads: Array<{ agentId: string; unreadAt: string }> = [];
+      let archives: Array<{ agentId: string; archivedAt: string }> = [];
+      setUnreadMarksLoader(async () => unreads);
+      setSubagentArchiveMarksLoader(async () => archives);
+      setSubagentLoader(async () => ({ version: "1", subagents: [doneSub] }));
+      const fake = createFakePaseo({
+        agents: [activeAgent("parent", { status: "idle", lastUserMessageAt: PROMPT })],
+        workspaces: [workspace()],
+      });
+      const mounted = await mountTasks(fake, "all");
+      try {
+        await act(async () => { await vi.waitFor(() => expect(mounted.current.byId.get("parent")?.children).toHaveLength(1)); });
+        expect(withSubagentCards(mounted.current.lanes).done.cards.find((card) => card.id === "a")).toMatchObject({ lane: "done", status: "done" });
+
+        // Mark unread moves the subagent card to review without affecting the parent.
+        unreads = [{ agentId: key, unreadAt: "2026-10-22T09:20:00.000Z" }];
+        await act(async () => mounted.current.refreshUnreads());
+        expect(mounted.current.byId.get("parent")?.lane).toBe("done");
+        expect(withSubagentCards(mounted.current.lanes).review.cards.find((card) => card.id === "a")).toMatchObject({ lane: "review", status: "unread", readable: true });
+
+        // Archive moves the subagent card to archived (and hides it when showArchived is false).
+        unreads = [];
+        archives = [{ agentId: key, archivedAt: "2026-10-22T09:21:00.000Z" }];
+        await act(async () => {
+          mounted.current.refreshUnreads();
+          mounted.current.refreshSubagentArchives?.();
+        });
+        expect(withSubagentCards(mounted.current.lanes, { showArchived: true }).archived.cards.find((card) => card.id === "a")).toMatchObject({ lane: "archived", status: "archived", archived: "agent" });
+        expect(withSubagentCards(mounted.current.lanes, { showArchived: false }).archived.cards.find((card) => card.id === "a")).toBeUndefined();
+        expect(withSubagentCards(mounted.current.lanes, { showArchived: false }).done.cards.find((card) => card.id === "a")).toBeUndefined();
+
+        // Unarchive brings it back to done.
+        archives = [];
+        await act(async () => mounted.current.refreshSubagentArchives?.());
+        expect(withSubagentCards(mounted.current.lanes).done.cards.find((card) => card.id === "a")).toMatchObject({ lane: "done", status: "done" });
+      } finally {
+        mounted.unmount();
+        setUnreadMarksLoader(null);
+        setSubagentArchiveMarksLoader(null);
+        setSubagentLoader(null);
+      }
+    });
+
+    it("clears a parent's subagent failure state when that failed subagent is archived", () => {
+      const failedSub = subagent("a", { status: "failed", updatedAt: "2026-10-22T09:18:55.000Z" });
+      const key = "parent/" + JSON.stringify([failedSub.id, failedSub.updatedAt]);
+      const archivedParent = withSubagents(doneCard(), [failedSub], undefined, undefined, new Map([[key, "2026-10-22T09:21:00.000Z"]]));
+      expect(archivedParent).toMatchObject({ lane: "done", status: "done", error: null });
+      expect(archivedParent.children[0]).toMatchObject({ id: "a", lane: "archived", status: "archived", archived: "agent" });
+    });
+
+    it("keeps unread and recently archived provider subagents visible when their done parent falls outside the 24h window", async () => {
+      const oldParentAt = new Date(Date.now() - 48 * 60 * 60 * 1000).toISOString();
+      const recentAt = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+      const doneSub = subagent("old-sub", { status: "completed", createdAt: oldParentAt, updatedAt: oldParentAt });
+      const key = "parent/" + JSON.stringify([doneSub.id, doneSub.updatedAt]);
+      let unreads: Array<{ agentId: string; unreadAt: string }> = [{ agentId: key, unreadAt: recentAt }];
+      let archives: Array<{ agentId: string; archivedAt: string }> = [];
+      setUnreadMarksLoader(async () => unreads);
+      setSubagentArchiveMarksLoader(async () => archives);
+      setSubagentLoader(async () => ({ version: "1", subagents: [doneSub] }));
+      const fake = createFakePaseo({
+        agents: [activeAgent("parent", { status: "idle", createdAt: oldParentAt, updatedAt: oldParentAt, lastUserMessageAt: oldParentAt })],
+        workspaces: [workspace()],
+      });
+      const mounted = await mountTasks(fake, "24h", true, true);
+      try {
+        await act(async () => {
+          await vi.waitFor(() => {
+            const expanded = withSubagentCards(mounted.current.lanes, {
+              showArchived: mounted.current.showArchived,
+              extraParents: mounted.current.extraProviderParents,
+              historyWindowMs: mounted.current.historyWindowMs,
+            });
+            expect(expanded.review.cards.find((card) => card.id === "old-sub")).toBeTruthy();
+          });
+        });
+        // Parent itself is outside 24h done window, yet its unread subagent stays in review.
+        expect(mounted.current.lanes.done.cards.find((card) => card.id === "parent")).toBeUndefined();
+
+        // Archiving the subagent today keeps it visible in the 24h archived lane even though its parent is older than 24h.
+        unreads = [];
+        archives = [{ agentId: key, archivedAt: recentAt }];
+        await act(async () => { await mounted.current.refreshMarks?.(); });
+        const expandedArchived = withSubagentCards(mounted.current.lanes, {
+          showArchived: mounted.current.showArchived,
+          extraParents: mounted.current.extraProviderParents,
+          historyWindowMs: mounted.current.historyWindowMs,
+        });
+        expect(expandedArchived.review.cards.find((card) => card.id === "old-sub")).toBeUndefined();
+        expect(expandedArchived.archived.cards.find((card) => card.id === "old-sub")).toMatchObject({
+          lane: "archived",
+          archived: "agent",
+          parent: { id: "parent", missing: true, archived: false },
+        });
+        // Filter options include archived subagent when showArchived is true.
+        const optsShown = buildFilterOptions(mounted.current, EMPTY_PARAMS);
+        expect(optsShown.agents.find((agent) => agent.id === "claude")?.count).toBe(1);
+
+        // Switching archived lane off excludes the archived subagent from filter options too.
+        await act(async () => setTasksArchivedLane(fake.paseo, false));
+        const optsHidden = buildFilterOptions(mounted.current, EMPTY_PARAMS);
+        expect(optsHidden.agents.find((agent) => agent.id === "claude")?.count ?? 0).toBe(0);
+      } finally {
+        mounted.unmount();
+        setUnreadMarksLoader(null);
+        setSubagentArchiveMarksLoader(null);
+        setSubagentLoader(null);
+      }
+    });
+
+    it("re-fetches an unarchived failed subagent parent even when the provider subagent version is unchanged", async () => {
+      const failedSub = subagent("a", { status: "failed", updatedAt: "2026-10-22T09:18:55.000Z" });
+      const key = "parent/" + JSON.stringify([failedSub.id, failedSub.updatedAt]);
+      let archives: Array<{ agentId: string; archivedAt: string }> = [];
+      setSubagentArchiveMarksLoader(async () => archives);
+      let calls = 0;
+      setSubagentLoader(async (since) => {
+        calls += 1;
+        return since === "v1" ? { version: "v1", subagents: null } : { version: "v1", subagents: [failedSub] };
+      });
+      const fake = createFakePaseo({
+        agents: [activeAgent("parent", { status: "idle", lastUserMessageAt: PROMPT })],
+        workspaces: [workspace()],
+      });
+      // Mount without history so parent is held solely by SUBAGENT_KEY.
+      const mounted = await mountTasks(fake, "24h", false, false);
+      try {
+        await act(async () => { await vi.waitFor(() => expect(mounted.current.byId.get("parent")?.lane).toBe("review")); });
+        // Archive drops the parent from SUBAGENT_KEY when archivedLane is off.
+        archives = [{ agentId: key, archivedAt: "2026-10-22T09:21:00.000Z" }];
+        await act(async () => { await mounted.current.refreshMarks?.(); });
+        expect(mounted.current.byId.has("parent")).toBe(false);
+        // Unarchiving clears the mark while subagents version stays "v1": parent must be re-fetched.
+        archives = [];
+        await act(async () => { await mounted.current.refreshMarks?.(); });
+        await act(async () => { await vi.waitFor(() => expect(mounted.current.byId.get("parent")?.lane).toBe("review")); });
+        expect(calls).toBeGreaterThanOrEqual(1);
+      } finally {
+        mounted.unmount();
+        setSubagentArchiveMarksLoader(null);
+        setSubagentLoader(null);
+      }
+    });
+
+    it("does not lose subagent polling after a rapid unsubscribe and resubscribe during an in-flight mark read", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      let releaseFirst!: () => void;
+      let archiveCalls = 0;
+      setSubagentArchiveMarksLoader(async () => {
+        archiveCalls += 1;
+        if (archiveCalls === 1) {
+          await new Promise<void>((resolve) => { releaseFirst = resolve; });
+        }
+        return [];
+      });
+      const child = subagent("sub-poll", { status: "running" });
+      setSubagentLoader(async () => ({ version: "v1", subagents: [child] }));
+      const fake = createFakePaseo({
+        agents: [activeAgent("parent", { status: "idle", lastUserMessageAt: PROMPT })],
+        workspaces: [workspace()],
+      });
+      let first = await mountTasks(fake, "all");
+      try {
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(archiveCalls).toBe(1);
+        // Unmount while the first archive read is still in flight, then mount again on the same API.
+        first.unmount();
+        const second = await mountTasks(fake, "all");
+        try {
+          await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+          releaseFirst();
+          await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+          await act(async () => { await vi.waitFor(() => expect(second.current.byId.get("parent")?.children).toHaveLength(1)); });
+          // Verify subsequent polling continues on the new generation.
+          const beforePoll = archiveCalls;
+          await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+          expect(archiveCalls).toBeGreaterThan(beforePoll);
+        } finally {
+          second.unmount();
+        }
+      } finally {
+        setSubagentArchiveMarksLoader(null);
+        setSubagentLoader(null);
+        vi.useRealTimers();
+      }
+    });
+
+    it("filters old archived provider subagents out of 24h window even when their parent is still running", () => {
+      const nowMs = Date.parse("2026-10-25T10:00:00.000Z");
+      const oldArchived = "2026-10-23T08:00:00.000Z";
+      const freshArchived = "2026-10-25T08:00:00.000Z";
+      const sOld = subagent("s-old", { status: "completed", updatedAt: oldArchived });
+      const sFresh = subagent("s-fresh", { status: "completed", updatedAt: freshArchived });
+      const archives = new Map([
+        ["parent/" + JSON.stringify([sOld.id, sOld.updatedAt]), oldArchived],
+        ["parent/" + JSON.stringify([sFresh.id, sFresh.updatedAt]), freshArchived],
+      ]);
+      const runningParent = withSubagents({ ...doneCard(), lane: "running", status: "running" }, [sOld, sFresh], undefined, undefined, archives);
+      const empty = (id: LaneId): LaneModel => ({ id, cards: [], hasMore: false, loading: false });
+      const lanes = Object.fromEntries(LANE_ORDER.map((id) => [id, empty(id)])) as Record<LaneId, LaneModel>;
+      lanes.running = { ...lanes.running, cards: [runningParent] };
+      const expanded = withSubagentCards(lanes, { showArchived: true, historyWindowMs: 24 * 60 * 60 * 1000, now: nowMs });
+      expect(expanded.archived.cards.map((card) => card.id)).toEqual(["s-fresh"]);
+    });
+
+    it("keeps previous marks untouched when one loader fails during refreshMarks", async () => {
+      const doneSub = subagent("a", { status: "completed", updatedAt: "2026-10-22T09:18:55.000Z" });
+      const key = "parent/" + JSON.stringify([doneSub.id, doneSub.updatedAt]);
+      let unreads: Array<{ agentId: string; unreadAt: string }> = [{ agentId: key, unreadAt: "2026-10-22T09:20:00.000Z" }];
+      let failArchives = false;
+      setUnreadMarksLoader(async () => unreads);
+      setSubagentArchiveMarksLoader(async () => {
+        if (failArchives) throw new Error("archive read failed");
+        return [];
+      });
+      setSubagentLoader(async () => ({ version: "1", subagents: [doneSub] }));
+      const fake = createFakePaseo({
+        agents: [activeAgent("parent", { status: "idle", lastUserMessageAt: PROMPT })],
+        workspaces: [workspace()],
+      });
+      const mounted = await mountTasks(fake, "all");
+      try {
+        await act(async () => {
+          await vi.waitFor(() => expect(withSubagentCards(mounted.current.lanes).review.cards.find((card) => card.id === "a")).toBeTruthy());
+        });
+        // Simulate server cleared unread + set archive, but archive loader fails: must NOT clear unread into done.
+        unreads = [];
+        failArchives = true;
+        let ok = true;
+        await act(async () => { ok = await mounted.current.refreshMarks!(); });
+        expect(ok).toBe(false);
+        expect(withSubagentCards(mounted.current.lanes).review.cards.find((card) => card.id === "a")).toBeTruthy();
+      } finally {
+        mounted.unmount();
+        setUnreadMarksLoader(null);
+        setSubagentArchiveMarksLoader(null);
+        setSubagentLoader(null);
+      }
+    });
+
+    it("keeps regular agent unread refresh working when subagent marks fail, and holds cold-start subagents until marks load", async () => {
+      const doneSub = subagent("cold-sub", { status: "completed", updatedAt: "2026-10-22T09:18:55.000Z" });
+      const subKey = "parent/" + JSON.stringify([doneSub.id, doneSub.updatedAt]);
+      let failSubagentMarks = true;
+      let agentUnreads: Array<{ agentId: string; unreadAt: string }> = [];
+      setReadMarksLoader(async () => []);
+      setUnreadMarksLoader(async () => agentUnreads);
+      setSubagentMarksLoader(async () => {
+        if (failSubagentMarks) throw new Error("subagent marks unavailable");
+        return { reads: [], unreads: [], archives: [{ agentId: subKey, archivedAt: "2026-10-22T09:19:00.000Z" }] };
+      });
+      setSubagentLoader(async () => ({ version: "v1", subagents: [doneSub] }));
+      const fake = createFakePaseo({
+        agents: [activeAgent("parent", { status: "idle", lastUserMessageAt: PROMPT })],
+        workspaces: [workspace()],
+      });
+      const mounted = await mountTasks(fake, "all", true, true);
+      try {
+        await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+        // Cold start: subagent marks failed, so archived subagent must NOT be flashed into active/done lanes.
+        expect(mounted.current.byId.get("parent")?.children ?? []).toEqual([]);
+        // Regular agent unread refresh still succeeds despite failing subagent marks.
+        agentUnreads = [{ agentId: "parent", unreadAt: "2026-10-22T09:20:00.000Z" }];
+        let okAgent = false;
+        await act(async () => { okAgent = (await mounted.current.refreshMarks?.("agent")) === true; });
+        expect(okAgent).toBe(true);
+        expect(mounted.current.byId.get("parent")?.lane).toBe("review");
+        // Once subagent marks recover, a refresh loads the marks cleanly without flashing.
+        failSubagentMarks = false;
+        let okSub = false;
+        await act(async () => { okSub = (await mounted.current.refreshMarks?.("subagent")) === true; });
+        expect(okSub).toBe(true);
+      } finally {
+        mounted.unmount();
+        setReadMarksLoader(null);
+        setUnreadMarksLoader(null);
+        setSubagentMarksLoader(null);
+        setSubagentLoader(null);
+      }
+    });
+
+    it("keeps regular agent mark polling running even when subagent marks hang forever", async () => {
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+      let agentUnreadCalls = 0;
+      let agentUnreads: Array<{ agentId: string; unreadAt: string }> = [];
+      setReadMarksLoader(async () => []);
+      setUnreadMarksLoader(async () => {
+        agentUnreadCalls += 1;
+        return agentUnreads;
+      });
+      // Subagent marks loader hangs indefinitely.
+      setSubagentMarksLoader(() => new Promise(() => {}));
+      setSubagentLoader(async () => ({ version: "v1", subagents: [] }));
+      const fake = createFakePaseo({
+        agents: [activeAgent("parent", { status: "idle", lastUserMessageAt: PROMPT })],
+        workspaces: [workspace()],
+      });
+      const mounted = await mountTasks(fake, "all", true, true);
+      try {
+        await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+        expect(agentUnreadCalls).toBeGreaterThanOrEqual(1);
+        agentUnreads = [{ agentId: "parent", unreadAt: "2026-10-22T09:20:00.000Z" }];
+        // Independent agent mark polling advances even while `readSubagents` is stalled on `subagentMarksLoader`.
+        await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+        expect(mounted.current.byId.get("parent")?.lane).toBe("review");
+      } finally {
+        mounted.unmount();
+        setReadMarksLoader(null);
+        setUnreadMarksLoader(null);
+        setSubagentMarksLoader(null);
+        setSubagentLoader(null);
+        vi.useRealTimers();
+      }
+    });
   });
+
   describe("subtasks still at work", () => {
     function doneParent(children: TaskCard["children"]): TaskCard {
       const card = sampleCards(Date.parse("2026-10-22T10:00:00.000Z")).find((sample) => sample.lane === "done")!;
@@ -10973,6 +11312,396 @@ describe("Tasks data store, archived lane", () => {
       expect(mounted.current.byId.get("archived-both")?.workspaceArchiveState).toBe("archived");
     } finally {
       mounted.unmount();
+    }
+  });
+
+  it("keeps the next page locked when a subscriber starts it during the previous landing", async () => {
+    const fake = createFakePaseo({
+      agents: Array.from({ length: 160 }, (_, i) => activeAgent(`page-${i}`, { status: "idle" })),
+      workspaces: [workspace()],
+    });
+    const mounted = await mountTasks(fake, "all");
+    let release: (() => void) | undefined;
+    try {
+      storeNotificationProbe.onSnapshot = (tasks) => {
+        if (release || tasks.lanes.done.loading || tasks.lanes.done.cards.length !== 100) return;
+        release = fake.holdPages();
+        tasks.loadMoreSearch!(() => true);
+      };
+      await act(async () => { mounted.current.loadMoreSearch!(() => true); });
+      expect(release).toBeDefined();
+      await act(async () => { mounted.current.loadMoreSearch!(() => true); });
+      expect(fake.pageCalls()).toHaveLength(2);
+      expect(mounted.current.lanes.done.loading).toBe(true);
+    } finally {
+      storeNotificationProbe.onSnapshot = undefined;
+      await act(async () => { release?.(); });
+      mounted.unmount();
+    }
+  });
+
+  it("keeps the parent request of a background child updated during a failed read", async () => {
+    const child = activeAgent("worker", { status: "running", workspaceId: "bg", labels: { "paseo.parent-agent-id": "p" }, updatedAt: recentIso(10_000) });
+    const fake = createFakePaseo({
+      agents: [child, activeAgent("p", { status: "idle", title: "Parent", updatedAt: recentIso(60_000) })],
+      workspaces: [workspace(), makeWorkspace({ id: "bg", projectId: "project-id", name: "bg", background: true } as never)],
+    });
+    const fail = fake.holdRefreshes();
+    const mounted = await mountTasks(fake, "24h", false);
+    try {
+      const requests = () => fake.calls.filter((call) => call.method === "agents.ref.refresh" && (call.input as { agentId: string }).agentId === "p");
+      expect(requests()).toHaveLength(1);
+      fake.passNewRefreshes();
+      await act(async () => { fake.upsertAgent({ ...child, updatedAt: recentIso(1_000), title: "New title" }); });
+      await act(async () => { fail(new Error("timeout")); });
+      expect(requests()).toHaveLength(2);
+      expect(mounted.current.byId.get("p")?.title).toBe("Parent");
+    } finally {
+      fail();
+      mounted.unmount();
+    }
+  });
+
+  it("reads an active worker's parent ahead of queued history titles", async () => {
+    const fake = createFakePaseo({
+      agents: [activeAgent("live-parent", { status: "idle", updatedAt: recentIso(60_000) })],
+      workspaces: [workspace(), makeWorkspace({ id: "bg", projectId: "project-id", name: "bg", background: true } as never)],
+    });
+    const mounted = await mountTasks(fake, "24h", false);
+    const release = fake.holdRefreshes();
+    try {
+      for (let i = 0; i < 12; i++) mounted.current.resolveParent(`history-${i}`);
+      fake.passNewRefreshes();
+      await act(async () => {
+        fake.upsertAgent(activeAgent("active-worker", { status: "running", workspaceId: "bg", labels: { "paseo.parent-agent-id": "live-parent" } }));
+      });
+      const requests = () => fake.calls.filter((call) => call.method === "agents.ref.refresh").map(({ input }) => (input as { agentId: string }).agentId);
+      expect(requests()).toHaveLength(4);
+      expect(requests()[3]).toBe("live-parent");
+      expect(mounted.current.byId.get("live-parent")?.lane).toBe("running");
+      await act(async () => { release(); });
+    } finally {
+      release();
+      mounted.unmount();
+    }
+  });
+
+  it("limits even a batch of active workers to four parent reads", async () => {
+    const fake = createFakePaseo({
+      agents: Array.from({ length: 12 }, (_, i) => activeAgent(`worker-${i}`, {
+        status: "running", workspaceId: "bg", labels: { "paseo.parent-agent-id": `p-${i}` },
+      })),
+      workspaces: [workspace(), makeWorkspace({ id: "bg", projectId: "project-id", name: "bg", background: true } as never)],
+    });
+    const release = fake.holdRefreshes();
+    const mounted = await mountTasks(fake, "all", false);
+    try {
+      const requests = () => fake.calls.filter((call) => call.method === "agents.ref.refresh");
+      expect(requests()).toHaveLength(4);
+      await act(async () => { release(); });
+      expect(requests()).toHaveLength(12);
+    } finally {
+      release();
+      mounted.unmount();
+    }
+  });
+
+  it.each(["follow-up", "retry", "worker completion"])("keeps four parent slots through a %s", async (scenario) => {
+    const fake = createFakePaseo({ agents: settledPageOverflow(), workspaces: [workspace()] });
+    const board = await mountTasks(fake, "all", false);
+    const worker = (i: number) => activeAgent(`worker-${i}`, {
+      status: "running", background: true, updatedAt: recentIso(10_000), labels: { "paseo.parent-agent-id": `p-${i}` },
+    });
+    const requests = () => fake.calls.filter((call) => call.method === "agents.ref.refresh").map(({ input }) => (input as { agentId: string }).agentId);
+    vi.useFakeTimers();
+    let release = fake.holdRefreshes();
+    const gates = [release];
+    try {
+      await act(async () => { fake.upsertAgent(worker(0)); });
+      gates.push(fake.holdRefreshes());
+      await act(async () => {
+        for (let i = 1; i < 8; i++) fake.upsertAgent(worker(i));
+      });
+      expect(requests()).toEqual(["p-0", "p-1", "p-2", "p-3"]);
+      if (scenario === "worker completion") {
+        await act(async () => {
+          fake.upsertAgent({ ...worker(4), status: "idle", requiresAttention: true, attentionReason: "finished", updatedAt: recentIso(0) });
+        });
+        await act(async () => { release(); });
+        expect(requests()[4]).toBe("p-5");
+        return;
+      }
+
+      // The paged waiting subscription receives removes for agents outside its first page.
+      for (let round = 0; round < 3; round++) {
+        const next = fake.holdRefreshes();
+        gates.push(next);
+        await act(async () => { fake.pushRemoveTo("p-0", isWaitingList); });
+        await act(async () => { release(); });
+        release = next;
+      }
+      expect(requests().filter((id) => id === "p-0")).toHaveLength(4);
+      if (scenario === "follow-up") {
+        expect(requests()).toHaveLength(7); // Three released, four pending.
+        return;
+      }
+      gates.push(fake.holdRefreshes());
+      await act(async () => { release(new Error("follow-up failed")); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(2_100); });
+      expect(requests()).toHaveLength(8); // Four released, four pending.
+      await act(async () => { gates[1]!(); });
+      expect(requests().filter((id) => id === "p-0")).toHaveLength(5);
+    } finally {
+      board.unmount();
+      for (const gate of gates) gate();
+      vi.useRealTimers();
+    }
+  });
+
+  it("gives a new worker the slot released by a finished worker before rereading its parent", async () => {
+    const fake = createFakePaseo({ agents: [], workspaces: [workspace()] });
+    const board = await mountTasks(fake, "all");
+    const worker = (id: string) => activeAgent(id, {
+      status: "running", background: true, updatedAt: recentIso(10_000), labels: { "paseo.parent-agent-id": `parent-${id}` },
+    });
+    const requests = () => fake.calls.filter((call) => call.method === "agents.ref.refresh")
+      .map(({ input }) => (input as { agentId: string }).agentId).filter((id) => id.startsWith("parent-") || id.startsWith("history-"));
+    const history = fake.holdRefreshes();
+    for (let i = 0; i < 3; i++) board.current.resolveParent(`history-${i}`);
+    const first = fake.holdRefreshes();
+    try {
+      await act(async () => { fake.upsertAgent(worker("first")); });
+      await act(async () => {
+        fake.upsertAgent({ ...worker("first"), status: "idle", requiresAttention: true, attentionReason: "finished", updatedAt: recentIso(0) });
+        fake.upsertAgent(worker("next"));
+      });
+      expect(requests()).toEqual(["history-0", "history-1", "history-2", "parent-first"]);
+      await act(async () => { first(); });
+      expect(requests().slice(4)).toEqual(["parent-next"]);
+      await act(async () => { history(); });
+      expect(requests().slice(4)).toEqual(["parent-next", "parent-first"]);
+    } finally {
+      board.unmount();
+      history();
+      first();
+    }
+  });
+
+  it("promotes the parent selected in details ahead of queued title lookups", async () => {
+    const fake = createFakePaseo({
+      agents: Array.from({ length: 12 }, (_, i) => activeAgent(`child-${i}`, {
+        status: "idle", updatedAt: recentIso(10_000 + i * 1_000), labels: { "paseo.parent-agent-id": `p-${i}` },
+      })),
+      workspaces: [workspace()],
+    });
+    const release = fake.holdRefreshes();
+    const mounted = await mountTasks(fake, "all");
+    try {
+      const requests = () => fake.calls.filter((call) => call.method === "agents.ref.refresh").map(({ input }) => (input as { agentId: string }).agentId);
+      const first = requests().length;
+      expect(requests()).not.toContain("p-11");
+      mounted.current.resolveParent("p-11");
+      await act(async () => { release(); });
+      expect(requests()[first]).toBe("p-11");
+      expect(requests()).toHaveLength(12);
+    } finally {
+      release();
+      mounted.unmount();
+    }
+  });
+
+  it("drops queued parent reads when their search page is released", async () => {
+    const fake = createFakePaseo({
+      agents: Array.from({ length: 62 }, (_, i) => activeAgent(`done-${i}`, {
+        status: "idle", requiresAttention: false, updatedAt: recentIso(10_000 + i * 1_000),
+        labels: i < 50 ? {} : { "paseo.parent-agent-id": `parent-${i}` },
+      })),
+      workspaces: [workspace()],
+    });
+    const mounted = await mountTasks(fake, "all");
+    const release = fake.holdRefreshes();
+    const owner = {};
+    try {
+      await act(async () => {
+        mounted.current.beginHistorySearch!(owner);
+        mounted.current.loadMoreSearch!(() => true);
+      });
+      const requests = () => fake.calls.filter((call) => call.method === "agents.ref.refresh" && (call.input as { agentId: string }).agentId.startsWith("parent-"));
+      expect(requests()).toHaveLength(3);
+      await act(async () => { mounted.current.endHistorySearch!(owner); });
+      expect(mounted.current.lanes.done.cards).toHaveLength(50);
+      await act(async () => { release(); });
+      expect(requests()).toHaveLength(3);
+
+      // The discarded reads must not leave unresolved cache entries for the next search.
+      for (let i = 50; i < 62; i++) {
+        fake.setAgentSilently(activeAgent(`parent-${i}`, { title: `Archived ${i}`, archivedAt: recentIso(1_000) }));
+      }
+      await act(async () => {
+        mounted.current.beginHistorySearch!(owner);
+        mounted.current.loadMoreSearch!(() => true);
+      });
+      expect(requests()).toHaveLength(15);
+      for (let i = 50; i < 62; i++) {
+        expect(mounted.current.byId.get(`done-${i}`)?.parent).toMatchObject({ title: `Archived ${i}`, archived: true });
+      }
+    } finally {
+      release();
+      mounted.unmount();
+    }
+  });
+
+  it("counts outstanding parent reads when the board reopens with old requests held", async () => {
+    const fake = createFakePaseo({ agents: [], workspaces: [workspace()] });
+    const first = await mountTasks(fake);
+    const release = fake.holdRefreshes();
+    for (let i = 0; i < 4; i++) first.current.resolveParent(`old-${i}`);
+    first.unmount();
+    const second = await mountTasks(fake);
+    const releaseNew = fake.holdRefreshes();
+    try {
+      for (let i = 0; i < 5; i++) second.current.resolveParent(`new-${i}`);
+      const requests = () => fake.calls.filter((call) => call.method === "agents.ref.refresh" && (call.input as { agentId: string }).agentId.startsWith("new-"));
+      expect(requests()).toHaveLength(0);
+      await act(async () => {
+        fake.upsertAgent(activeAgent("new-worker", { status: "running", background: true, labels: { "paseo.parent-agent-id": "priority" } }));
+      });
+      const all = () => fake.calls.filter((call) => call.method === "agents.ref.refresh").map(({ input }) => (input as { agentId: string }).agentId);
+      expect(all()).toEqual(["old-0", "old-1", "old-2", "priority"]);
+      await act(async () => { release(); });
+      expect(requests()).toHaveLength(2);
+      expect(all()).not.toContain("old-3");
+      await act(async () => { releaseNew(); });
+      expect(requests()).toHaveLength(5);
+    } finally {
+      release();
+      releaseNew();
+      second.unmount();
+    }
+  });
+
+  it("reserves a slot for active parents and resolves every title while explicit refreshes bypass the queue", async () => {
+    const parents = Array.from({ length: 12 }, (_, index) =>
+      makeAgent({ id: `archived-p-${index}`, status: "idle", title: `Parent ${index}`, archivedAt: at(4) }));
+    const orphans = Array.from({ length: 12 }, (_, index) =>
+      activeAgent(`orphan-${index}`, { status: "running", labels: { "paseo.parent-agent-id": `archived-p-${index}` } }));
+    const fake = createFakePaseo({ agents: [...orphans, ...parents], workspaces: [workspace()] });
+    const release = fake.holdRefreshes();
+    const mounted = await mountTasks(fake, "24h", false);
+    try {
+      const started = fake.calls.filter((call) => call.method === "agents.ref.refresh");
+      expect(started).toHaveLength(3);
+      const queued = parents.find(({ id }) => !started.some(({ input }) => (input as { agentId: string }).agentId === id))!;
+      const explicit = mounted.current.refreshParent(queued.id);
+      expect(fake.calls.filter((call) => call.method === "agents.ref.refresh")).toHaveLength(4);
+      await act(async () => { release(); await explicit; });
+      expect(fake.calls.filter((call) => call.method === "agents.ref.refresh")).toHaveLength(12);
+      for (let index = 0; index < 12; index += 1) {
+        expect(mounted.current.byId.get(`orphan-${index}`)?.parent).toEqual({
+          id: `archived-p-${index}`,
+          title: `Parent ${index}`,
+          missing: true,
+          archived: true,
+          archivedAs: "agent",
+        });
+      }
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("polls via combined tasks.sync independently of a stalled provider scan, preserves newer direct reads, and falls back on older servers", async () => {
+    const prompt = Date.now() - 10 * 60_000;
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const fake = createFakePaseo({
+      agents: [
+        activeAgent("done-a", { status: "closed", updatedAt: iso(prompt), lastUserMessageAt: iso(prompt) }),
+        activeAgent("linked", { status: "running" }),
+        makeAgent({ id: "origin-parent", status: "idle", title: "Origin Parent", archivedAt: at(4) }),
+      ],
+      workspaces: [workspace()],
+    });
+    const syncCalls: unknown[] = [];
+    let releaseFirstSync!: () => void;
+    const firstSyncGate = new Promise<void>((resolve) => { releaseFirstSync = resolve; });
+    let firstCall = true;
+    setTasksSyncLoader(async (input) => {
+      syncCalls.push(input);
+      if (firstCall) {
+        firstCall = false;
+        await firstSyncGate;
+        return {
+          reads: [], unreads: [],
+          origins: { version: "o1", origins: [{ agentId: "linked", parentAgentId: "origin-parent" }] },
+        };
+      }
+      return {
+        reads: [], unreads: [{ agentId: "done-a", unreadAt: iso(prompt + 30_000) }],
+        origins: { version: "o1", origins: null },
+      };
+    });
+    const directUnreads = vi.fn(async () => [{ agentId: "done-a", unreadAt: iso(prompt + 30_000) }]);
+    const providerMarks = vi.fn(async () => ({ reads: [], unreads: [], archives: [] }));
+    const scan = vi.fn(() => new Promise<never>(() => {}));
+    const legacyOrigins = vi.fn(async () => ({ version: "o2", origins: [] }));
+    setUnreadMarksLoader(directUnreads);
+    setSubagentMarksLoader(providerMarks);
+    setSubagentLoader(scan);
+    setParentOriginsLoader(legacyOrigins);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const mounted = await mountTasks(fake, "all");
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+        for (let index = 0; index < 4; index += 1) await Promise.resolve();
+      });
+      expect(syncCalls).toEqual([{}]);
+      expect(providerMarks).toHaveBeenCalledTimes(1);
+      expect(scan).toHaveBeenCalledTimes(1);
+      expect(providerMarks.mock.invocationCallOrder[0]).toBeLessThan(scan.mock.invocationCallOrder[0]!);
+      expect(directUnreads).not.toHaveBeenCalled();
+
+      // While the first tasks.sync is in flight, a direct refreshUnreads() lands newer marks;
+      // the older tasks.sync answer must not overwrite them.
+      await act(async () => {
+        mounted.current.refreshUnreads();
+        for (let index = 0; index < 8; index += 1) await Promise.resolve();
+      });
+      expect(mounted.current.byId.get("done-a")?.lane).toBe("review");
+
+      await act(async () => {
+        releaseFirstSync();
+        for (let index = 0; index < 16; index += 1) await Promise.resolve();
+      });
+      expect(mounted.current.byId.get("done-a")?.lane).toBe("review");
+      expect(mounted.current.byId.get("linked")?.parent).toMatchObject({ id: "origin-parent", detached: true });
+
+      // The provider scan is still blocked. Ordinary marks and parent origins keep polling.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_100);
+        for (let index = 0; index < 12; index += 1) await Promise.resolve();
+      });
+      expect(syncCalls[1]).toEqual({ originsSince: "o1" });
+
+      // Simulate connecting to an older server that lacks tasks.sync: falls back cleanly.
+      setTasksSyncLoader(async () => {
+        throw new Error("Request failed: Plugin better-paseo does not contribute RPC tasks.sync");
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_100);
+        for (let index = 0; index < 12; index += 1) await Promise.resolve();
+      });
+      expect(legacyOrigins).toHaveBeenCalledWith("o1");
+      expect(directUnreads).toHaveBeenCalledTimes(2);
+      expect(scan).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+      mounted.unmount();
+      setTasksSyncLoader(null);
+      setUnreadMarksLoader(null);
+      setSubagentLoader(null);
+      setSubagentMarksLoader(null);
+      setParentOriginsLoader(null);
     }
   });
 });
