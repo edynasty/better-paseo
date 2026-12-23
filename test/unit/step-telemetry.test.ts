@@ -15,6 +15,7 @@ import {
   combineStepTelemetry,
   conversationIdFromPersistence,
   isAntigravityProvider,
+  parseAgyModelAndEffort,
   resolveStepTps,
 } from "../../server/step-telemetry";
 import {
@@ -32,9 +33,11 @@ import {
 import { summarizeToolGroup } from "../../client/tools/group";
 import {
   matchReasoningTelemetry,
+  matchReplyModelTelemetry,
   matchToolTelemetry,
   resetStepTelemetryStore,
 } from "../../client/state/step-telemetry";
+import { registerTimelineEntry, replyEndsTurn } from "../../client/timeline-order";
 import {
   observeToolCall,
   observedToolDurationMs,
@@ -685,5 +688,180 @@ describe("multi-provider step telemetry parsers", () => {
       meta: ["8s"],
       subMeta: [],
     });
+  });
+
+  it("extracts AGY model labels and effort without stripping non-effort parentheticals", () => {
+    expect(parseAgyModelAndEffort("gemini-4-neon", "Gemini Neon (High)")).toEqual({
+      model: "gemini-4-neon",
+      modelLabel: "Gemini Neon",
+      thinkingOptionId: "high",
+    });
+    expect(parseAgyModelAndEffort("gemini-4-hydrogen-tiered-high", "Gemini Hydrogen (High)")).toEqual({
+      model: "gemini-4-hydrogen-tiered-high",
+      modelLabel: "Gemini Hydrogen",
+      thinkingOptionId: "high",
+    });
+    expect(parseAgyModelAndEffort("gemini-pro-orchestrator-neon", "Orchestrator (Neon)")).toEqual({
+      model: "gemini-pro-orchestrator-neon",
+      modelLabel: "Orchestrator (Neon)",
+    });
+    expect(parseAgyModelAndEffort("gemini-4-neon-xhigh")).toEqual({
+      model: "gemini-4-neon-xhigh",
+      thinkingOptionId: "xhigh",
+    });
+  });
+
+  it("populates models in AGY combineStepTelemetry from DB generations and transcript rows", () => {
+    const t0 = Date.parse("2026-12-23T08:00:00.000Z");
+    const t1 = Date.parse("2026-12-23T08:00:10.000Z");
+    const transcript = [
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(t0).toISOString(),
+        thinking: "Checking code",
+      }),
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        created_at: new Date(t1).toISOString(),
+        model: "gemini-4-hydrogen-tiered-high",
+      }),
+    ].join("\n");
+    const res = combineStepTelemetry(
+      {
+        generations: [
+          {
+            stepIndices: [1],
+            outputTokens: 100,
+            ttftMs: 1000,
+            streamingMs: 2000,
+            model: "gemini-4-neon",
+            displayName: "Gemini Neon (High)",
+          },
+          {
+            stepIndices: [5],
+            outputTokens: 50,
+            ttftMs: 500,
+            streamingMs: 1000,
+            model: "gemini-pro-orchestrator-neon",
+            displayName: "Orchestrator (Neon)",
+          },
+        ],
+        times: new Map([
+          [1, { createdMs: t0, viewableMs: null, finishedMs: t0 + 3000, completedMs: null, startedMs: null }],
+          [5, { createdMs: t1 + 5000, viewableMs: null, finishedMs: t1 + 6500, completedMs: null, startedMs: null }],
+        ]),
+      },
+      transcript,
+    );
+    expect(res.models).toEqual([
+      { at: t0 + 3000, model: "gemini-4-neon", modelLabel: "Gemini Neon", thinkingOptionId: "high" },
+      { at: t1, model: "gemini-4-hydrogen-tiered-high", thinkingOptionId: "high" },
+      { at: t1 + 6500, model: "gemini-pro-orchestrator-neon", modelLabel: "Orchestrator (Neon)" },
+    ]);
+  });
+
+  it("extracts models across OMP, Claude, Codex, and OpenCode parsers", () => {
+    const ompRes = parseOmpPiStepTelemetry([
+      JSON.stringify({ type: "model_change", model: "anthropic/claude-opus-5-5" }),
+      JSON.stringify({ type: "thinking_level_change", thinkingLevel: "max" }),
+      JSON.stringify({
+        type: "message",
+        timestamp: "2026-12-23T08:00:05.000Z",
+        message: { role: "assistant", duration: 2000, ttft: 500, usage: { output: 200 } },
+      }),
+    ].join("\n"));
+    expect(ompRes.models).toEqual([
+      { at: Date.parse("2026-12-23T08:00:05.000Z"), model: "anthropic/claude-opus-5-5", thinkingOptionId: "max" },
+    ]);
+
+    const claudeRes = parseClaudeStepTelemetry([
+      JSON.stringify({
+        type: "assistant",
+        timestamp: "2026-12-23T08:01:00.000Z",
+        effort: "high",
+        message: { id: "msg_1", role: "assistant", model: "claude-sonnet-5-5", usage: { output_tokens: 120 }, content: [] },
+      }),
+    ].join("\n"));
+    expect(claudeRes.models).toEqual([
+      { at: Date.parse("2026-12-23T08:01:00.000Z"), model: "claude-sonnet-5-5", thinkingOptionId: "high" },
+    ]);
+
+    const codexRes = parseCodexRolloutTelemetry([
+      JSON.stringify({ type: "turn_context", timestamp: "2026-12-23T08:02:00.000Z", payload: { model: "gpt-6.1-sol", effort: "high" } }),
+      JSON.stringify({ type: "response_item", timestamp: "2026-12-23T08:02:05.000Z", payload: { type: "message", role: "assistant" } }),
+    ].join("\n"));
+    expect(codexRes.models).toEqual([
+      { at: Date.parse("2026-12-23T08:02:05.000Z"), model: "gpt-6.1-sol", thinkingOptionId: "high" },
+    ]);
+
+    const opencodeRes = parseOpenCodeStepTelemetry([
+      {
+        id: "oc_m1",
+        time_created: 1_700_000_000_000,
+        time_updated: 1_700_000_005_000,
+        data: JSON.stringify({ role: "assistant", providerID: "google", modelID: "gemini-4-neon", variant: "high", tokens: { output: 80 } }),
+      },
+    ], []);
+    expect(opencodeRes.models).toEqual([
+      { at: 1_700_000_005_000, model: "google/gemini-4-neon", thinkingOptionId: "high" },
+    ]);
+  });
+
+  it("matches reply model telemetry across mid-session model switches and fallbacks", () => {
+    const snapshot: StepTelemetryResponse = {
+      available: true,
+      provider: "antigravity",
+      reasoning: [],
+      tools: [],
+      models: [
+        { at: 10_000, model: "gemini-4-neon", modelLabel: "Gemini Neon", thinkingOptionId: "high" },
+        { at: 50_000, model: "gemini-4-hydrogen-tiered-high", modelLabel: "Gemini Hydrogen", thinkingOptionId: "high" },
+      ],
+    };
+    expect(matchReplyModelTelemetry(snapshot, 12_000)).toEqual({
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      modelLabel: "Gemini Neon",
+      thinkingOptionId: "high",
+    });
+    expect(matchReplyModelTelemetry(snapshot, 60_000)).toEqual({
+      provider: "antigravity",
+      model: "gemini-4-hydrogen-tiered-high",
+      modelLabel: "Gemini Hydrogen",
+      thinkingOptionId: "high",
+    });
+    expect(matchReplyModelTelemetry(snapshot, 1_000)).toEqual({
+      provider: "antigravity",
+      model: "gemini-4-neon",
+      modelLabel: "Gemini Neon",
+      thinkingOptionId: "high",
+    });
+    expect(matchReplyModelTelemetry({ available: true, provider: "antigravity", reasoning: [], tools: [], models: [{ at: 0, model: "fallback-model" }] }, 12_000)).toEqual({
+      provider: "antigravity",
+      model: "fallback-model",
+      modelLabel: null,
+      thinkingOptionId: undefined,
+    });
+  });
+
+  it("detects subagent reply turn boundaries accurately via replyEndsTurn", () => {
+    const id = "provider:parent-turn-test:sub-1";
+    const cleanups = [
+      registerTimelineEntry(id, 1000, "prompt", "p1"),
+      registerTimelineEntry(id, 2000, "reply", "r1"),
+      registerTimelineEntry(id, 3000, "tool", "t1"),
+      registerTimelineEntry(id, 4000, "reply", "r2"),
+      registerTimelineEntry(id, 5000, "prompt", "p2"),
+      registerTimelineEntry(id, 6000, "reply", "r3"),
+    ];
+    try {
+      expect(replyEndsTurn(id, 2000, "reply")).toBe(false); // followed by tool
+      expect(replyEndsTurn(id, 4000, "reply")).toBe(true); // followed by prompt
+      expect(replyEndsTurn(id, 6000, "reply")).toBe(true); // tail of timeline
+    } finally {
+      for (const cleanup of cleanups) cleanup();
+    }
   });
 });

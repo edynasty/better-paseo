@@ -27,10 +27,20 @@ export const toolStepMetricSchema = z.object({
 });
 export type ToolStepMetric = z.output<typeof toolStepMetricSchema>;
 
+export const stepModelInfoSchema = z.object({
+  at: z.number(),
+  model: z.string(),
+  modelLabel: z.string().optional(),
+  thinkingOptionId: z.string().nullable().optional(),
+});
+export type StepModelInfo = z.output<typeof stepModelInfoSchema>;
+
 export const stepTelemetryResponseSchema = z.object({
   available: z.boolean(),
+  provider: z.string().optional(),
   reasoning: z.array(reasoningStepMetricSchema),
   tools: z.array(toolStepMetricSchema),
+  models: z.array(stepModelInfoSchema).optional(),
 });
 export type StepTelemetryResponse = z.output<typeof stepTelemetryResponseSchema>;
 
@@ -39,6 +49,29 @@ export const stepTelemetryRpc = defineRpc({
   input: z.object({ agentId: z.string().min(1) }),
   output: stepTelemetryResponseSchema,
 });
+
+/**
+ * Parses Paseo's virtual timeline agentId for provider subagent panels:
+ * `provider:${encodeURIComponent(parentAgentId)}:${encodeURIComponent(subagentId)}`.
+ */
+export function parseProviderSubagentAgentId(
+  agentId: string,
+): { parentAgentId: string; subagentId: string } | null {
+  if (!agentId.startsWith("provider:")) return null;
+  const rest = agentId.slice("provider:".length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep === rest.length - 1 || rest.indexOf(":", sep + 1) !== -1) {
+    return null;
+  }
+  try {
+    const parentAgentId = decodeURIComponent(rest.slice(0, sep)).trim();
+    const subagentId = decodeURIComponent(rest.slice(sep + 1)).trim();
+    if (!parentAgentId || !subagentId) return null;
+    return { parentAgentId, subagentId };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Normalizes thought text into a short, whitespace-insensitive prefix key so

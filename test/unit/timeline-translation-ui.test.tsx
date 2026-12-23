@@ -149,6 +149,7 @@ vi.mock("../../client/timeline-order", () => ({
   useHiddenQuestion: () => false,
   useHasEntryAfter: () => false,
   useNextEntryIsRow: () => false,
+  useReplyEndsTurn: () => false,
   useChecklistBelow: () => ({ anythingBelow: false, rowBelow: false, boundaryBelow: false }),
   useTimelineEntry() {},
   useTimelineToolGroup: () => ({ position: "solo", inGroup: false }),

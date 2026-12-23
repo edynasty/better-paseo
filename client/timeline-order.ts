@@ -1266,6 +1266,21 @@ export function nextEntryIsRow(agentId: string, at: number, kind: TimelineEntryK
 }
 
 /**
+ * True when nothing follows this reply before the next user prompt (or the end
+ * of the timeline), combining mounted and remembered settled entries so
+ * virtualized scrolling keeps turn-end detection stable.
+ */
+export function replyEndsTurn(agentId: string, at: number, kind: TimelineEntryKind): boolean {
+  const self = { at, order: KIND_ORDER[kind] };
+  const remembered = nextSettledPlace(agentId, self);
+  const timeline = timelines.get(agentId);
+  const positions = timeline ? timelineLookup(timeline).positions : [];
+  const mounted = positions[lowerBound(positions.length, (i) => compare(positions[i]!, self) > 0)];
+  const next = mounted && (!remembered || compare(mounted, remembered) <= 0) ? mounted : remembered;
+  return !next || next.order === KIND_ORDER.prompt;
+}
+
+/**
  * True when anything of this agent's sits below this item. A row's bottom gap
  * is only spare with something below it; the newest row sits on the list's own
  * padding, and taking 12 from there puts its last line under the composer.
@@ -1369,4 +1384,12 @@ export function useHasEntryAfter(agentId: string, at: number, kind: TimelineEntr
   const getSnapshot = useCallback(() => hasEntryAfter(agentId, at, kind, settledKey), [agentId, at, kind, settledKey]);
   const subscribeAgent = useCallback((listener: () => void) => subscribe(agentId, listener), [agentId]);
   return useSyncExternalStore(subscribeAgent, getSnapshot, getSnapshot);
+}
+
+/** `replyEndsTurn`, kept current as items mount and unmount; pinned to false unless `follow`. */
+export function useReplyEndsTurn(agentId: string, at: number, kind: TimelineEntryKind, follow = true): boolean {
+  const getSnapshot = useCallback(() => replyEndsTurn(agentId, at, kind), [agentId, at, kind]);
+  const subscribeAgent = useCallback((listener: () => void) => subscribe(agentId, listener), [agentId]);
+  const snapshot = follow ? getSnapshot : notFollowed;
+  return useSyncExternalStore(subscribeAgent, snapshot, snapshot);
 }

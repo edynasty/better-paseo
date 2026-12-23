@@ -19,8 +19,10 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   normalizeThoughtKey,
   normalizeToolFamily,
+  parseProviderSubagentAgentId,
   stepTelemetryRpc,
   type ReasoningStepMetric,
+  type StepModelInfo,
   type StepTelemetryResponse,
   type ToolStepMetric,
 } from "../shared/step-telemetry-rpc";
@@ -30,7 +32,6 @@ import { withWorkspaceApi } from "./tasks/provider-subagents";
 import {
   extractPersistenceIds,
   isSupportedTelemetryProvider,
-  parseProviderSubagentAgentId,
   readNonAgyStepTelemetry,
   type ProviderAgentRef,
 } from "./step-telemetry-providers";
@@ -154,6 +155,60 @@ function nestedField(map: ProtoFieldMap | null | undefined, fieldNumber: number)
   const val = firstField(map, fieldNumber);
   if (!val || typeof val === "number") return new Map();
   return decodeProtoFields(val);
+}
+
+function decodeProtoString(value: ProtoValue | undefined): string {
+  if (!value || typeof value === "number" || value.length === 0) return "";
+  return Buffer.from(value).toString("utf8").trim();
+}
+
+const AGY_DISPLAY_EFFORT_RE = /\s*\((minimal|low|medium|high|xhigh|extra\s*high|max)\)\s*$/i;
+const AGY_MODEL_EFFORT_RE = /-(minimal|low|medium|high|xhigh|max)$/i;
+
+function normalizeAgyEffort(raw: string): string {
+  const lower = raw.trim().toLowerCase().replace(/\s+/g, "");
+  return lower === "extrahigh" ? "xhigh" : lower;
+}
+
+/**
+ * Extracts a clean display label and thinking effort level from AGY `gen_metadata`
+ * fields without stripping non-effort parentheticals such as `(Neon)` or `(Carbon)`.
+ */
+export function parseAgyModelAndEffort(
+  rawModel: string | null | undefined,
+  displayName?: string | null,
+): { model: string; modelLabel?: string; thinkingOptionId?: string | null } | null {
+  const raw = (rawModel ?? "").trim();
+  const disp = (displayName ?? "").trim();
+  const model = raw || disp;
+  if (!model) return null;
+
+  let modelLabel: string | undefined;
+  let thinkingOptionId: string | undefined;
+
+  if (disp) {
+    const match = disp.match(AGY_DISPLAY_EFFORT_RE);
+    if (match) {
+      thinkingOptionId = normalizeAgyEffort(match[1]!);
+      const stripped = disp.slice(0, match.index).trim();
+      if (stripped) modelLabel = stripped;
+    } else {
+      modelLabel = disp;
+    }
+  }
+
+  if (thinkingOptionId === undefined && raw) {
+    const match = raw.match(AGY_MODEL_EFFORT_RE);
+    if (match) {
+      thinkingOptionId = normalizeAgyEffort(match[1]!);
+    }
+  }
+
+  return {
+    model,
+    ...(modelLabel ? { modelLabel } : {}),
+    ...(thinkingOptionId !== undefined ? { thinkingOptionId } : {}),
+  };
 }
 
 function decodeMilliseconds(durationValue: ProtoValue | undefined): number | null {
@@ -482,6 +537,8 @@ interface RawGeneration {
   totalTokens?: number;
   ttftMs: number | null;
   streamingMs: number | null;
+  model?: string;
+  displayName?: string;
 }
 
 interface RawStepTiming {
@@ -497,6 +554,7 @@ interface TranscriptStep {
   type?: string;
   created_at?: string;
   thinking?: string;
+  model?: string;
   output_tokens?: number;
   content?: string;
   tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }>;
@@ -559,12 +617,18 @@ export function readDbStepData(db: DatabaseSyncInstance): {
         const inputTokens = firstField(usage, 2, 0);
         const outputTokens = firstField(usage, 3, 0);
         const cacheReadTokens = firstField(usage, 5, 0);
+        const responseModel = decodeProtoString(firstField(chat, 19));
+        const displayName = decodeProtoString(firstField(chat, 21));
+        const configModelId = decodeProtoString(firstField(nestedField(generation, 3), 28));
+        const model = responseModel || configModelId || undefined;
         generations.push({
           stepIndices,
           outputTokens,
           totalTokens: inputTokens + cacheReadTokens + outputTokens,
           ttftMs: decodeMilliseconds(firstField(chat, 11)),
           streamingMs: decodeMilliseconds(firstField(chat, 12)),
+          ...(model ? { model } : {}),
+          ...(displayName ? { displayName } : {}),
         });
       } catch {
         /* ignore malformed generation */
@@ -629,6 +693,7 @@ export function combineStepTelemetry(
 
   const reasoning: ReasoningStepMetric[] = [];
   const tools: ToolStepMetric[] = [];
+  const models: StepModelInfo[] = [];
   const coveredPlannerSteps = new Set<number>();
 
   for (let i = 0; i < steps.length; i++) {
@@ -658,11 +723,21 @@ export function combineStepTelemetry(
       durationMs: wallDurationMs,
     });
 
+    const resolvedDur = speed.durationMs ?? 0;
+    const resolvedCreated = createdMs ?? (finishedMs != null ? finishedMs - resolvedDur : 0);
+    const resolvedFinished = finishedMs ?? resolvedCreated + resolvedDur;
+    const parsedModel = parseAgyModelAndEffort(gen?.model ?? step.model, gen?.displayName);
+    if (parsedModel) {
+      models.push({
+        at: resolvedFinished || resolvedCreated,
+        model: parsedModel.model,
+        ...(parsedModel.modelLabel ? { modelLabel: parsedModel.modelLabel } : {}),
+        ...(parsedModel.thinkingOptionId !== undefined ? { thinkingOptionId: parsedModel.thinkingOptionId } : {}),
+      });
+    }
+
     const thoughtKey = normalizeThoughtKey(step.thinking);
     if (stepIdx >= 0 && (thoughtKey || speed.durationMs != null || speed.tps != null || totalTokens > 0)) {
-      const resolvedDur = speed.durationMs ?? 0;
-      const resolvedCreated = createdMs ?? (finishedMs != null ? finishedMs - resolvedDur : 0);
-      const resolvedFinished = finishedMs ?? resolvedCreated + resolvedDur;
       if (resolvedDur > 0 || speed.tps != null || totalTokens > 0) {
         coveredPlannerSteps.add(stepIdx);
         reasoning.push({
@@ -678,6 +753,8 @@ export function combineStepTelemetry(
           tps: speed.tps,
         });
       }
+    } else if (stepIdx >= 0 && parsedModel) {
+      coveredPlannerSteps.add(stepIdx);
     }
 
     if (Array.isArray(step.tool_calls) && step.tool_calls.length > 0) {
@@ -724,10 +801,19 @@ export function combineStepTelemetry(
       durationMs: wallDurationMs,
     });
     const totalTokens = gen.totalTokens && gen.totalTokens > 0 ? gen.totalTokens : gen.outputTokens;
-    if ((speed.durationMs ?? 0) <= 0 && speed.tps == null && totalTokens <= 0) continue;
     const resolvedDur = speed.durationMs ?? 0;
     const resolvedCreated = createdMs ?? (finishedMs != null ? finishedMs - resolvedDur : 0);
     const resolvedFinished = finishedMs ?? resolvedCreated + resolvedDur;
+    const parsedModel = parseAgyModelAndEffort(gen.model, gen.displayName);
+    if (parsedModel) {
+      models.push({
+        at: resolvedFinished || resolvedCreated,
+        model: parsedModel.model,
+        ...(parsedModel.modelLabel ? { modelLabel: parsedModel.modelLabel } : {}),
+        ...(parsedModel.thinkingOptionId !== undefined ? { thinkingOptionId: parsedModel.thinkingOptionId } : {}),
+      });
+    }
+    if (resolvedDur <= 0 && speed.tps == null && totalTokens <= 0) continue;
     reasoning.push({
       stepIndex: stepIdx,
       thoughtKey: "",
@@ -744,7 +830,8 @@ export function combineStepTelemetry(
 
   reasoning.sort((a, b) => a.stepIndex - b.stepIndex);
   tools.sort((a, b) => a.stepIndex - b.stepIndex);
-  return { available: true, reasoning, tools };
+  models.sort((a, b) => a.at - b.at);
+  return { available: true, reasoning, tools, ...(models.length > 0 ? { models } : {}) };
 }
 
 // --- Cached reader + Paseo server registration ----------------------------
@@ -877,11 +964,11 @@ export function registerStepTelemetryServer(server: PluginServerContext): void {
       if (isAntigravityProvider(id.provider)) {
         const convId = id.subagentId ?? id.conversationId;
         if (!convId) {
-          return { available: true, reasoning: [], tools: [] };
+          return { available: true, provider: id.provider, reasoning: [], tools: [] };
         }
-        return readAgyStepTelemetry(convId);
+        return { ...readAgyStepTelemetry(convId), provider: id.provider };
       }
-      return readNonAgyStepTelemetry(id);
+      return { ...readNonAgyStepTelemetry(id), provider: id.provider };
     };
 
     let result = readForIdentity(identity);

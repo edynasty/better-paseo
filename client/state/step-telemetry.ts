@@ -6,6 +6,7 @@ import {
   normalizeToolFamily,
   stepTelemetryRpc,
   type ReasoningStepMetric,
+  type StepModelInfo,
   type StepTelemetryResponse,
   type ToolStepMetric,
 } from "../../shared/step-telemetry-rpc";
@@ -73,7 +74,9 @@ function publishSlot(slot: AgentTelemetrySlot): void {
 function sameTelemetry(a: StepTelemetryResponse | null, b: StepTelemetryResponse): boolean {
   if (!a) return false;
   if (a.available !== b.available) return false;
+  if (a.provider !== b.provider) return false;
   if (a.reasoning.length !== b.reasoning.length || a.tools.length !== b.tools.length) return false;
+  if ((a.models?.length ?? 0) !== (b.models?.length ?? 0)) return false;
   const lastRa = a.reasoning[a.reasoning.length - 1];
   const lastRb = b.reasoning[b.reasoning.length - 1];
   if (
@@ -91,6 +94,16 @@ function sameTelemetry(a: StepTelemetryResponse | null, b: StepTelemetryResponse
     lastTa?.stepIndex !== lastTb?.stepIndex ||
     lastTa?.callId !== lastTb?.callId ||
     lastTa?.durationMs !== lastTb?.durationMs
+  ) {
+    return false;
+  }
+  const lastMa = a.models?.[a.models.length - 1];
+  const lastMb = b.models?.[b.models.length - 1];
+  if (
+    lastMa?.at !== lastMb?.at ||
+    lastMa?.model !== lastMb?.model ||
+    lastMa?.modelLabel !== lastMb?.modelLabel ||
+    lastMa?.thinkingOptionId !== lastMb?.thinkingOptionId
   ) {
     return false;
   }
@@ -190,12 +203,13 @@ export function resetStepTelemetryStore(): void {
   allStores.clear();
 }
 
-function useAgentStepTelemetry(agentId: string): StepTelemetryResponse | null {
+function useAgentStepTelemetry(agentId: string, enabled = true): StepTelemetryResponse | null {
   const host = usePaseo();
   const store = useMemo(() => slotsFor(host), [host]);
   const fetchTelemetry = useRpc(stepTelemetryRpc);
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
+      if (!enabled || !agentId) return () => {};
       const slot = getOrCreateSlot(store, agentId);
       const fetcherChanged = slot.fetcher !== fetchTelemetry;
       slot.fetcher = fetchTelemetry;
@@ -210,11 +224,11 @@ function useAgentStepTelemetry(agentId: string): StepTelemetryResponse | null {
         slot.listeners.delete(onStoreChange);
       };
     },
-    [store, agentId, fetchTelemetry],
+    [store, agentId, fetchTelemetry, enabled],
   );
   const getSnapshot = useCallback(
-    () => store.get(agentId)?.data ?? EMPTY_RESPONSE,
-    [store, agentId],
+    () => (enabled && agentId ? store.get(agentId)?.data ?? EMPTY_RESPONSE : EMPTY_RESPONSE),
+    [store, agentId, enabled],
   );
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
@@ -411,6 +425,72 @@ export function useReasoningStepTelemetry(
   }, [agentId, host, streaming, snapshot?.available, result.durationMs, result.ttftMs, result.tps, result.outputTokens]);
 
   return result;
+}
+
+export function matchReplyModelTelemetry(
+  snapshot: StepTelemetryResponse | null,
+  replyAtMs: number,
+): {
+  provider: string | null;
+  model: string | null;
+  modelLabel: string | null;
+  thinkingOptionId: string | null | undefined;
+} {
+  const provider = snapshot?.provider ?? null;
+  const models = snapshot?.available ? snapshot.models : undefined;
+  if (!models?.length) {
+    return { provider, model: null, modelLabel: null, thinkingOptionId: undefined };
+  }
+
+  let bestBefore: StepModelInfo | null = null;
+  for (const entry of models) {
+    if (entry.at > 0 && entry.at <= replyAtMs + 15_000) {
+      if (!bestBefore || entry.at >= bestBefore.at) {
+        bestBefore = entry;
+      }
+    }
+  }
+  let chosen = bestBefore;
+  if (!chosen && Number.isFinite(replyAtMs) && replyAtMs > 0) {
+    let bestDist = Infinity;
+    for (const entry of models) {
+      if (entry.at <= 0) continue;
+      const dist = Math.abs(entry.at - replyAtMs);
+      if (dist < bestDist) {
+        bestDist = dist;
+        chosen = entry;
+      }
+    }
+  }
+  if (!chosen) {
+    chosen = models[models.length - 1]!;
+  }
+  return {
+    provider,
+    model: chosen.model,
+    modelLabel: chosen.modelLabel ?? null,
+    thinkingOptionId: chosen.thinkingOptionId,
+  };
+}
+
+export function useSubagentReplyModel(
+  agentId: string,
+  replyAtMs: number,
+  enabled: boolean,
+): {
+  provider: string | null;
+  model: string | null;
+  modelLabel: string | null;
+  thinkingOptionId: string | null | undefined;
+} {
+  const snapshot = useAgentStepTelemetry(agentId, enabled);
+  return useMemo(
+    () =>
+      enabled
+        ? matchReplyModelTelemetry(snapshot, replyAtMs)
+        : { provider: null, model: null, modelLabel: null, thinkingOptionId: undefined },
+    [snapshot, replyAtMs, enabled],
+  );
 }
 
 export function useToolStepTelemetry(

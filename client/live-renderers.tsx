@@ -15,7 +15,8 @@ import { createReasoningSegmenter } from "./reasoning/segment";
 import { useReasoningKey } from "./reasoning/key";
 import { observeReasoning, observedDurationMs } from "./reasoning/observed";
 import { observeToolCall, observedToolDurationMs } from "./tools/observed";
-import { useReasoningStepTelemetry, useToolStepTelemetry } from "./state/step-telemetry";
+import { useReasoningStepTelemetry, useSubagentReplyModel, useToolStepTelemetry } from "./state/step-telemetry";
+import { parseProviderSubagentAgentId } from "../shared/step-telemetry-rpc";
 import { useDisclosure } from "./state/disclosure-store";
 import { TaskList, TaskListPanel, useTaskListPanel } from "./components/task-list";
 import { TaskActivityRow } from "./components/task-activity-row";
@@ -42,7 +43,7 @@ import { useHoldRunningCard } from "./state/running-card-holders";
 import { setPromptUsage, usePromptUsage } from "./state/prompt-usage";
 import { useAgentMessageSender } from "./state/agent-message-senders";
 import { legacyPillRequest } from "./timeline-level-control";
-import { useFooterModel } from "./state/footer-model";
+import { formatFallbackThinkingLabel, useFooterModel } from "./state/footer-model";
 import { useDetectHostTurnFooter, useHostDrawsTurnFooter } from "./state/host-turn-footer";
 import { type AssistantRowData } from "./assistant-transform";
 import { isSystemErrorReply } from "./assistant-text";
@@ -60,7 +61,7 @@ import { AssistantFooter } from "./components/turn-footer";
 import { SystemCard } from "./components/system-card";
 import { parseSystemEnvelope } from "./system-envelope";
 import { textItemTailKey, useIsTimelineTail, useNoteTimelineItem, useTextItemTailKey, useTimelineTailAt } from "./timeline-tail";
-import { useChecklistBelow, useHasEntryAfter, useHiddenQuestion, useNextEntryIsRow, useTimelineEntry, useTimelineToolGroup, viewBox } from "./timeline-order";
+import { useChecklistBelow, useHasEntryAfter, useHiddenQuestion, useNextEntryIsRow, useReplyEndsTurn, useTimelineEntry, useTimelineToolGroup, viewBox } from "./timeline-order";
 import { useHostStacksRows } from "./host-row-gap";
 import { BlockPlacementContext, type BlockKind } from "./details/contracts";
 import { DetailsHostSlot } from "./details/shell/details-host-slot";
@@ -733,8 +734,9 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
   useSelectionActions(tokens, preferences.selectionActions);
   const revealPath = useRpc(revealPathRpc);
   const toast = useToast();
-  const cwd = useAgent(agentId, (agent) => agent.cwd);
-  const provider = useAgent(agentId, (agent) => agent.provider);
+  const agentLookupId = parseProviderSubagentAgentId(agentId)?.parentAgentId ?? agentId;
+  const cwd = useAgent(agentLookupId, (agent) => agent.cwd);
+  const provider = useAgent(agentLookupId, (agent) => agent.provider);
   const codex = useCodexProvider(provider);
   const onRevealPath = useCallback((path: string, onMissing?: () => void) => {
     revealWithSetting(revealPath, toast, cwd ?? "", path, onMissing);
@@ -799,7 +801,8 @@ function LiveAssistantMessageRenderer({
   const translationStreaming = wholeTranslated !== null
     ? inlineTranslationStreaming(whole)
     : inlineTranslationStreaming(inline);
-  const provider = useAgent(agentId, (agent) => agent.provider);
+  const agentLookupId = parseProviderSubagentAgentId(agentId)?.parentAgentId ?? agentId;
+  const provider = useAgent(agentLookupId, (agent) => agent.provider);
   const codex = useCodexProvider(provider);
   const directives = directiveMode(codex, true);
   const probe = probeCard(
@@ -854,7 +857,7 @@ function LiveAssistantMessageRenderer({
   // relative to the agent's directory.
   const revealPath = useRpc(revealPathRpc);
   const toast = useToast();
-  const cwd = useAgent(agentId, (agent) => agent.cwd);
+  const cwd = useAgent(agentLookupId, (agent) => agent.cwd);
   const handleRevealPath = useCallback(
     (path: string, onMissing?: () => void) => {
       revealWithSetting(revealPath, toast, cwd ?? "", path, onMissing);
@@ -1076,11 +1079,34 @@ const TurnFooter = memo(function TurnFooter({
    */
   takenBack: number;
 }) {
-  const running = useAgent(agentId, (agent) => agent.status === "running");
+  const subagentParentId = parseProviderSubagentAgentId(agentId)?.parentAgentId ?? null;
+  const running = useAgent(subagentParentId ? "" : agentId, (agent) => agent.status === "running");
   const paseo = usePaseo();
-  const timing = useTurnFooter(paseo, agentId, at.getTime(), text, running, streaming);
+  const timing = useTurnFooter(
+    paseo,
+    agentId,
+    at.getTime(),
+    text,
+    subagentParentId ? null : running,
+    subagentParentId ? true : streaming,
+  );
   const shown = useEnhancerPreferences().showReplyFooter;
   const hiddenQuestion = useHiddenQuestion(agentId, timing?.trailingQuestion);
+  const subagentEndsTurn = useReplyEndsTurn(agentId, at.getTime(), "reply", subagentParentId !== null && !streaming && shown);
+  const subagentModel = useSubagentReplyModel(
+    agentId,
+    at.getTime(),
+    subagentParentId !== null && !streaming && shown && subagentEndsTurn,
+  );
+  if (subagentParentId !== null) {
+    if (!shown || streaming || !subagentEndsTurn || (!subagentModel.model && !subagentModel.modelLabel)) return null;
+    return <CompletedReplyFooter agentId={agentId} parentAgentId={subagentParentId} providerFallback={subagentModel.provider}
+      replyAt={at.getTime()} text={text} theme={theme} at={at} tokens={tokens}
+      compact={compact} durationMs={null} startedAt={null}
+      turnModel={subagentModel.model} turnModelLabel={subagentModel.modelLabel} turnThinkingOptionId={subagentModel.thinkingOptionId}
+      hostFooterBelow={true}
+      takenBack={takenBack} />;
+  }
   if (!timing || !shown) return null;
   return <CompletedReplyFooter agentId={agentId} replyAt={at.getTime()} text={text} theme={theme} at={new Date(timing.completedAt)} tokens={tokens}
     compact={compact} durationMs={timing.durationMs} startedAt={timing.startedAt} usage={timing.usage}
@@ -1106,8 +1132,12 @@ function hostFooterSpace(takenBack: number): { spaceAbove: number } {
 /** The host's footer hangs under a later row of the turn: nothing to take back. */
 const HOST_FOOTER_ELSEWHERE = { spaceAbove: 0 };
 
-function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compact, durationMs, startedAt, usage, turnModel, turnThinkingOptionId, hostFooterBelow, takenBack }: {
+function CompletedReplyFooter({ agentId, parentAgentId = null, providerFallback = null, replyAt, text, at, theme, tokens, compact, durationMs, startedAt, usage, turnModel, turnModelLabel = null, turnThinkingOptionId, hostFooterBelow, takenBack }: {
   agentId: string;
+  /** Parent agent ID when rendering inside a provider subagent virtual timeline. */
+  parentAgentId?: string | null;
+  /** Fallback provider name from server step telemetry when parent snapshot is unavailable. */
+  providerFallback?: string | null;
   /** The reply row's timestamp, which its split rows share. */
   replyAt: number;
   text: string;
@@ -1120,6 +1150,8 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
   usage?: TurnUsage;
   /** Model recorded for this completed turn; undefined when unavailable. */
   turnModel?: string | null;
+  /** Display label fallback extracted from provider telemetry (e.g. AGY `gen_metadata`). */
+  turnModelLabel?: string | null;
   /** Thinking level recorded for this completed turn; null means model default, undefined means unknown. */
   turnThinkingOptionId?: string | null;
   /**
@@ -1130,10 +1162,12 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
   hostFooterBelow: boolean;
   takenBack: number;
 }) {
-  const agentName = useAgent(agentId, (agent) => agent.provider);
-  const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
+  const agentLookupId = parentAgentId ?? agentId;
+  const providerFromAgent = useAgent(agentLookupId, (agent) => agent.provider);
+  const agentName = providerFromAgent ?? providerFallback ?? null;
+  const workspaceId = useAgent(agentLookupId, (agent) => agent.workspaceId);
   const hostDraws = useDetectHostTurnFooter(workspaceId);
-  const cwd = useAgent(agentId, (agent) => agent.cwd);
+  const cwd = useAgent(agentLookupId, (agent) => agent.cwd);
   const paseo = usePaseo();
   const modelId = turnModel ?? null;
   const thinkingOptionId = turnThinkingOptionId ?? null;
@@ -1141,10 +1175,12 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
   // resolve the model's default label; when unknown (`undefined`, e.g. from
   // host `turnMetrics` alone), omit the thinking level rather than guessing.
   const model = useFooterModel(paseo, agentName, modelId, thinkingOptionId, cwd,
-    { defaultThinking: turnThinkingOptionId !== undefined });
+    { requireCwd: !parentAgentId, defaultThinking: turnThinkingOptionId !== undefined });
+  const resolvedModelName = model.modelName ?? turnModelLabel ?? (parentAgentId ? modelId : null);
+  const resolvedThinkingLabel = model.thinkingLabel ?? (resolvedModelName && !model.modelName ? formatFallbackThinkingLabel(turnThinkingOptionId) : null);
   const translation = useMemo(() => ({ agentId, theme, replyKey: replyTranslationKey(agentId, replyAt) }), [agentId, theme, replyAt]);
-  return <AssistantFooter translation={translation} text={text} at={at} agentName={agentName} modelId={modelId} modelName={model.modelName}
-    thinkingLabel={model.thinkingLabel}
+  return <AssistantFooter translation={translation} text={text} at={at} agentName={agentName} modelId={modelId} modelName={resolvedModelName}
+    thinkingLabel={resolvedThinkingLabel}
     durationMs={durationMs} startedAt={startedAt} usage={usage} tokens={tokens} compact={compact}
     hostFooter={hostDraws ? hostFooterBelow ? hostFooterSpace(takenBack) : HOST_FOOTER_ELSEWHERE : null} />;
 }

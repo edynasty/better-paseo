@@ -4,10 +4,14 @@ import { isAbsolute, join, resolve } from "node:path";
 import {
   normalizeThoughtKey,
   normalizeToolFamily,
+  parseProviderSubagentAgentId,
   type ReasoningStepMetric,
+  type StepModelInfo,
   type StepTelemetryResponse,
   type ToolStepMetric,
 } from "../shared/step-telemetry-rpc";
+
+export { parseProviderSubagentAgentId };
 import { claudeProjectName } from "./tasks/session-tokens";
 import {
   fileStamp,
@@ -30,27 +34,14 @@ const VALID_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const MAX_JSONL_BYTES = 64 * 1024 * 1024;
 const MAX_CACHE_ENTRIES = 64;
 
-/**
- * Parses Paseo's virtual timeline agentId for provider subagent panels:
- * `provider:${encodeURIComponent(parentAgentId)}:${encodeURIComponent(subagentId)}`.
- */
-export function parseProviderSubagentAgentId(
-  agentId: string,
-): { parentAgentId: string; subagentId: string } | null {
-  if (!agentId.startsWith("provider:")) return null;
-  const rest = agentId.slice("provider:".length);
-  const sep = rest.indexOf(":");
-  if (sep <= 0 || sep === rest.length - 1 || rest.indexOf(":", sep + 1) !== -1) {
-    return null;
-  }
-  try {
-    const parentAgentId = decodeURIComponent(rest.slice(0, sep)).trim();
-    const subagentId = decodeURIComponent(rest.slice(sep + 1)).trim();
-    if (!parentAgentId || !subagentId) return null;
-    return { parentAgentId, subagentId };
-  } catch {
-    return null;
-  }
+function nonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
+}
+
+function formatProviderModel(provider: string | null, model: string | null): string | null {
+  if (!model) return null;
+  if (!provider || model.includes("/")) return model;
+  return `${provider}/${model}`;
 }
 
 function isSafeSubagentSegment(name: string): boolean {
@@ -254,19 +245,33 @@ export function extractPersistenceIds(persistence: unknown): {
 export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryResponse {
   const reasoning: ReasoningStepMetric[] = [];
   const tools: ToolStepMetric[] = [];
+  const models: StepModelInfo[] = [];
   const pendingTools = new Map<string, { name: string; targetHint: string; startedMs: number }>();
 
   let stepIdx = 0;
   let prevEventMs: number | null = null;
+  let currentModel: string | null = null;
+  let currentThinking: string | null = null;
 
   for (const rawLine of jsonlText.split("\n")) {
     const line = rawLine.trim();
-    if (!line || !line.includes('"message"')) continue;
+    if (
+      !line ||
+      (!line.includes('"message"') && !line.includes('"model_change"') && !line.includes('"thinking_level_change"'))
+    ) {
+      continue;
+    }
     let entry: {
       type?: string;
       timestamp?: unknown;
+      model?: unknown;
+      modelId?: unknown;
+      provider?: unknown;
+      thinkingLevel?: unknown;
       message?: {
         role?: string;
+        provider?: unknown;
+        model?: unknown;
         timestamp?: unknown;
         completedAt?: unknown;
         duration?: unknown;
@@ -287,6 +292,17 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
     try {
       entry = JSON.parse(line);
     } catch {
+      continue;
+    }
+    if (entry.type === "model_change") {
+      const next =
+        nonEmptyString(entry.model) ??
+        formatProviderModel(nonEmptyString(entry.provider), nonEmptyString(entry.modelId));
+      if (next) currentModel = next;
+      continue;
+    }
+    if (entry.type === "thinking_level_change") {
+      currentThinking = nonEmptyString(entry.thinkingLevel);
       continue;
     }
     if (entry.type !== "message" || !entry.message) continue;
@@ -331,6 +347,16 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
       const resolvedDur = speed.durationMs ?? 0;
       const resolvedFinished = completedMs ?? (startedMs != null ? startedMs + resolvedDur : 0);
       const resolvedCreated = startedMs ?? (resolvedFinished > 0 ? resolvedFinished - resolvedDur : 0);
+
+      const resolvedModel =
+        formatProviderModel(nonEmptyString(msg.provider), nonEmptyString(msg.model)) ?? currentModel;
+      if (resolvedModel) {
+        models.push({
+          at: resolvedFinished || resolvedCreated,
+          model: resolvedModel,
+          ...(currentThinking !== null ? { thinkingOptionId: currentThinking } : {}),
+        });
+      }
 
       const blocks = Array.isArray(msg.content) ? msg.content : [];
       const thinkingTexts: string[] = [];
@@ -412,7 +438,7 @@ export function parseOmpPiStepTelemetry(jsonlText: string): StepTelemetryRespons
     }
   }
 
-  return { available: true, reasoning, tools };
+  return { available: true, reasoning, tools, ...(models.length > 0 ? { models } : {}) };
 }
 
 function pathWithinRoots(filePath: string, roots: readonly string[]): boolean {
@@ -602,6 +628,8 @@ export function parseDevinStepTelemetry(
     outputTokens: number;
     totalTokens: number;
     tps: number | null;
+    model: string | null;
+    thinkingOptionId: string | null;
   }
 
   const assistantByMsgId = new Map<string, AssistantEntry>();
@@ -613,10 +641,13 @@ export function parseDevinStepTelemetry(
       message_id?: string;
       role?: string;
       name?: string;
+      model?: unknown;
       tool_call_id?: string;
       thinking?: string | { thinking?: string } | null;
       reasoning_content?: string | null;
       metadata?: {
+        model?: unknown;
+        model_name?: unknown;
         num_tokens?: number | null;
         created_at?: string | null;
         started_generation_at?: string | null;
@@ -685,8 +716,17 @@ export function parseDevinStepTelemetry(
       });
       const tps = directTps ?? computed.tps;
       const durationMs = computed.durationMs ?? wallDur ?? 0;
+      const ext = meta?.extensions;
+      const model =
+        nonEmptyString(cm.model) ??
+        nonEmptyString(meta?.model) ??
+        nonEmptyString(meta?.model_name) ??
+        nonEmptyString(ext?.model) ??
+        nonEmptyString(ext?.model_name);
+      const thinkingOptionId =
+        nonEmptyString(ext?.reasoning_effort) ?? nonEmptyString(ext?.thinking_level);
 
-      if (durationMs <= 0 && tps == null && totalTokens <= 0) continue;
+      if (durationMs <= 0 && tps == null && totalTokens <= 0 && !model) continue;
       const resolvedCreated = startedMs ?? (finishedMs > 0 ? finishedMs - durationMs : 0);
       const resolvedFinished = finishedMs > 0 ? finishedMs : resolvedCreated + durationMs;
 
@@ -695,6 +735,7 @@ export function parseDevinStepTelemetry(
       if (
         !existing ||
         (!existing.thoughtKey && thoughtKey) ||
+        (!existing.model && model) ||
         (existing.tps == null && tps != null) ||
         totalTokens > existing.totalTokens ||
         durationMs > existing.durationMs
@@ -711,6 +752,8 @@ export function parseDevinStepTelemetry(
           outputTokens: Math.max(outputTokens, existing?.outputTokens ?? 0),
           totalTokens: Math.max(totalTokens, existing?.totalTokens ?? 0),
           tps: tps ?? existing?.tps ?? null,
+          model: model ?? existing?.model ?? null,
+          thinkingOptionId: thinkingOptionId ?? existing?.thinkingOptionId ?? null,
         });
       }
       continue;
@@ -762,10 +805,20 @@ export function parseDevinStepTelemetry(
     }
   }
 
-  const reasoning: ReasoningStepMetric[] = [...assistantByMsgId.values()]
-    .sort((a, b) => a.order - b.order)
-    .map((entry, idx) => ({
-      stepIndex: idx,
+  const sortedAssistants = [...assistantByMsgId.values()].sort((a, b) => a.order - b.order);
+  const models: StepModelInfo[] = [];
+  const reasoning: ReasoningStepMetric[] = [];
+  for (const entry of sortedAssistants) {
+    if (entry.model) {
+      models.push({
+        at: entry.finishedMs || entry.createdMs,
+        model: entry.model,
+        ...(entry.thinkingOptionId ? { thinkingOptionId: entry.thinkingOptionId } : {}),
+      });
+    }
+    if (entry.durationMs <= 0 && entry.tps == null && entry.totalTokens <= 0) continue;
+    reasoning.push({
+      stepIndex: reasoning.length,
       thoughtKey: entry.thoughtKey,
       createdMs: entry.createdMs,
       finishedMs: entry.finishedMs,
@@ -775,10 +828,11 @@ export function parseDevinStepTelemetry(
       outputTokens: entry.outputTokens,
       ...(entry.totalTokens > 0 ? { totalTokens: entry.totalTokens } : {}),
       tps: entry.tps,
-    }));
+    });
+  }
 
   const tools = [...toolByCallId.values()].sort((a, b) => a.stepIndex - b.stepIndex);
-  return { available: true, reasoning, tools };
+  return { available: true, reasoning, tools, ...(models.length > 0 ? { models } : {}) };
 }
 
 function candidateDevinDbPaths(): string[] {
@@ -875,15 +929,19 @@ function codexItemFamily(itemType: string): string {
 
 export function parseCodexRolloutTelemetry(jsonlText: string): {
   tokens: CodexTokenSample[];
+  models: StepModelInfo[];
   fallback: StepTelemetryResponse;
 } {
   const tokens: CodexTokenSample[] = [];
+  const models: StepModelInfo[] = [];
   const reasoning: ReasoningStepMetric[] = [];
   const tools: ToolStepMetric[] = [];
   const pendingCalls = new Map<string, { name: string; targetHint: string; startedMs: number }>();
 
   let stepIdx = 0;
   let prevTs: number | null = null;
+  let currentModel: string | null = null;
+  let currentEffort: string | null = null;
 
   for (const rawLine of jsonlText.split("\n")) {
     const line = rawLine.trim();
@@ -902,6 +960,26 @@ export function parseCodexRolloutTelemetry(jsonlText: string): {
     const payload = entry.payload;
     if (!payload) continue;
     const pType = typeof payload.type === "string" ? payload.type : "";
+
+    if (entry.type === "turn_context") {
+      const nextModel = nonEmptyString(payload.model);
+      if (nextModel) currentModel = nextModel;
+      const nextEffort = nonEmptyString(payload.effort);
+      if (nextEffort) currentEffort = nextEffort;
+      else if (payload.effort === null) currentEffort = null;
+      continue;
+    }
+
+    if (entry.type === "event_msg" && pType === "task_complete" && ts != null) {
+      if (currentModel) {
+        models.push({
+          at: ts,
+          model: currentModel,
+          ...(currentEffort !== null ? { thinkingOptionId: currentEffort } : {}),
+        });
+      }
+      continue;
+    }
 
     if (entry.type === "event_msg" && pType === "token_count" && ts != null) {
       const info = payload.info as
@@ -925,6 +1003,13 @@ export function parseCodexRolloutTelemetry(jsonlText: string): {
 
     if (entry.type === "response_item" && ts != null) {
       if (pType === "reasoning") {
+        if (currentModel) {
+          models.push({
+            at: ts,
+            model: currentModel,
+            ...(currentEffort !== null ? { thinkingOptionId: currentEffort } : {}),
+          });
+        }
         const summaryParts: string[] = [];
         if (Array.isArray(payload.summary)) {
           for (const s of payload.summary) {
@@ -981,6 +1066,13 @@ export function parseCodexRolloutTelemetry(jsonlText: string): {
         });
         prevTs = ts;
       } else if (pType === "message") {
+        if (payload.role === "assistant" && currentModel) {
+          models.push({
+            at: ts,
+            model: currentModel,
+            ...(currentEffort !== null ? { thinkingOptionId: currentEffort } : {}),
+          });
+        }
         prevTs = ts;
       }
     }
@@ -988,7 +1080,7 @@ export function parseCodexRolloutTelemetry(jsonlText: string): {
 
   // Enrich fallback reasoning items with nearby token_count output tokens.
   attachCodexTokens(reasoning, tokens);
-  return { tokens, fallback: { available: true, reasoning, tools } };
+  return { tokens, models, fallback: { available: true, reasoning, tools, ...(models.length > 0 ? { models } : {}) } };
 }
 
 function attachCodexTokens(reasoning: ReasoningStepMetric[], tokens: readonly CodexTokenSample[]): void {
@@ -1167,7 +1259,7 @@ export function readCodexStepTelemetry(agent: ProviderAgentRef): StepTelemetryRe
   const cached = getCached(cacheKey, stamp);
   if (cached) return cached;
 
-  let rolloutParsed: { tokens: CodexTokenSample[]; fallback: StepTelemetryResponse } | null = null;
+  let rolloutParsed: { tokens: CodexTokenSample[]; models: StepModelInfo[]; fallback: StepTelemetryResponse } | null = null;
   if (rolloutPath) {
     const text = readBoundedFile(rolloutPath);
     if (text) rolloutParsed = parseCodexRolloutTelemetry(text);
@@ -1184,10 +1276,11 @@ export function readCodexStepTelemetry(agent: ProviderAgentRef): StepTelemetryRe
           .all(sessionId) as unknown as CodexThreadItemRow[],
       );
       if (rows && rows.length > 0) {
+        const parsed = parseCodexThreadItems(rows, rolloutParsed?.tokens ?? []);
         return setCached(
           cacheKey,
           stamp,
-          parseCodexThreadItems(rows, rolloutParsed?.tokens ?? []),
+          rolloutParsed?.models.length ? { ...parsed, models: rolloutParsed.models } : parsed,
         );
       }
     }
@@ -1212,6 +1305,8 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
     thinkingTexts: string[];
     outputTokens: number;
     totalTokens: number;
+    model: string | null;
+    effort: string | null;
   }
 
   const assistantGroups = new Map<string, ClaudeAssistantGroup>();
@@ -1227,6 +1322,7 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
     let entry: {
       type?: string;
       timestamp?: unknown;
+      effort?: unknown;
       toolUseResult?: { durationMs?: unknown } | null;
       message?: {
         id?: string;
@@ -1253,6 +1349,8 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
     if (entry.type === "assistant" && entry.message) {
       if (entry.message.model === "<synthetic>") continue;
       const msgId = typeof entry.message.id === "string" && entry.message.id ? entry.message.id : `line:${order}`;
+      const entryModel = nonEmptyString(entry.message.model);
+      const entryEffort = nonEmptyString(entry.effort);
       let group = assistantGroups.get(msgId);
       if (!group) {
         group = {
@@ -1263,11 +1361,15 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
           thinkingTexts: [],
           outputTokens: 0,
           totalTokens: 0,
+          model: entryModel,
+          effort: entryEffort,
         };
         assistantGroups.set(msgId, group);
       } else {
         if (ts < group.firstLineMs) group.firstLineMs = ts;
         if (ts > group.lastLineMs) group.lastLineMs = ts;
+        if (entryModel) group.model = entryModel;
+        if (entryEffort) group.effort = entryEffort;
       }
 
       const usage = entry.message.usage;
@@ -1337,7 +1439,15 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
   }
 
   const reasoning: ReasoningStepMetric[] = [];
+  const models: StepModelInfo[] = [];
   for (const group of [...assistantGroups.values()].sort((a, b) => a.order - b.order)) {
+    if (group.model) {
+      models.push({
+        at: group.lastLineMs,
+        model: group.model,
+        ...(group.effort ? { thinkingOptionId: group.effort } : {}),
+      });
+    }
     const spanMs = group.lastLineMs > group.firstLineMs ? group.lastLineMs - group.firstLineMs : null;
     const fromBoundaryMs =
       group.prevEventMs != null &&
@@ -1382,7 +1492,7 @@ export function parseClaudeStepTelemetry(jsonlText: string): StepTelemetryRespon
   }
 
   tools.sort((a, b) => a.stepIndex - b.stepIndex);
-  return { available: true, reasoning, tools };
+  return { available: true, reasoning, tools, ...(models.length > 0 ? { models } : {}) };
 }
 
 function locateClaudeFile(agent: ProviderAgentRef): string | null {
@@ -1458,10 +1568,14 @@ export function parseOpenCodeStepTelemetry(
   parts: readonly OpenCodePartRow[],
 ): StepTelemetryResponse {
   const msgStats = new Map<string, { outputTokens: number; totalTokens: number; createdMs: number; updatedMs: number }>();
+  const models: StepModelInfo[] = [];
   for (const row of messages) {
     try {
       const data = JSON.parse(row.data) as {
         role?: string;
+        modelID?: unknown;
+        providerID?: unknown;
+        variant?: unknown;
         tokens?: {
           total?: unknown;
           input?: unknown;
@@ -1471,6 +1585,17 @@ export function parseOpenCodeStepTelemetry(
         };
       };
       if (data.role !== "assistant") continue;
+      const createdMs = parseTs(row.time_created) ?? 0;
+      const updatedMs = parseTs(row.time_updated) ?? 0;
+      const model = formatProviderModel(nonEmptyString(data.providerID), nonEmptyString(data.modelID));
+      const variant = nonEmptyString(data.variant);
+      if (model) {
+        models.push({
+          at: updatedMs || createdMs,
+          model,
+          ...(variant ? { thinkingOptionId: variant } : {}),
+        });
+      }
       const out = (nonNegNum(data.tokens?.output) ?? 0) + (nonNegNum(data.tokens?.reasoning) ?? 0);
       const total =
         nonNegNum(data.tokens?.total) ??
@@ -1481,8 +1606,8 @@ export function parseOpenCodeStepTelemetry(
       msgStats.set(row.id, {
         outputTokens: out,
         totalTokens: total,
-        createdMs: parseTs(row.time_created) ?? 0,
-        updatedMs: parseTs(row.time_updated) ?? 0,
+        createdMs,
+        updatedMs,
       });
     } catch {
       /* ignore */
@@ -1565,7 +1690,7 @@ export function parseOpenCodeStepTelemetry(
     }
   }
 
-  return { available: true, reasoning, tools };
+  return { available: true, reasoning, tools, ...(models.length > 0 ? { models } : {}) };
 }
 
 function candidateOpenCodeDbPaths(): string[] {

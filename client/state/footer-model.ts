@@ -91,6 +91,26 @@ function useCatalog<T>(providers: object, kind: string, provider: string | null,
   return useSyncExternalStore(subscribe, get, get);
 }
 
+const MODEL_EFFORT_SUFFIX_RE = /(?:-tiered)?-(?:minimal|low|medium|high|xhigh|max)$/i;
+
+const THINKING_LABEL_MAP: Record<string, string> = {
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra High",
+  max: "Max",
+};
+
+/** Formats a raw thinking effort ID when the provider catalog lacks a matching label. */
+export function formatFallbackThinkingLabel(thinkingOptionId: string | null | undefined): string | null {
+  const raw = (thinkingOptionId ?? "").trim();
+  if (!raw) return null;
+  const known = THINKING_LABEL_MAP[raw.toLowerCase()];
+  if (known) return known;
+  return raw.length <= 24 ? raw.charAt(0).toUpperCase() + raw.slice(1) : null;
+}
+
 /** Use the same provider labels and default thinking option as the model picker. */
 export function footerModel(
   catalog: PaseoProviderModelsResult,
@@ -98,11 +118,13 @@ export function footerModel(
   thinkingOptionId: string | null,
   { defaultThinking = true }: { defaultThinking?: boolean } = {},
 ): FooterModel {
-  const model = catalog.models?.find((entry) => {
-    if (entry.id === modelId || entry.aliases?.includes(modelId)) return true;
+  const findExact = (id: string) => catalog.models?.find((entry) => {
+    if (entry.id === id || entry.aliases?.includes(id)) return true;
     const meta = (entry as { metadata?: { modelId?: unknown } }).metadata;
-    return typeof meta?.modelId === "string" && meta.modelId === modelId;
+    return typeof meta?.modelId === "string" && meta.modelId === id;
   });
+  const baseId = modelId.replace(MODEL_EFFORT_SUFFIX_RE, "");
+  const model = findExact(modelId) ?? (baseId !== modelId ? findExact(baseId) : undefined);
   if (!defaultThinking && thinkingOptionId === null) {
     return { modelName: model?.label ?? null, thinkingLabel: null };
   }

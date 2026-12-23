@@ -3,7 +3,7 @@ import React from "react";
 import TestRenderer, { act } from "react-test-renderer";
 import "./helpers/quiet-renderer";
 import type { PaseoProviderModelsResult } from "@getpaseo/client";
-import { footerModel, useFooterModel } from "../../client/state/footer-model";
+import { footerModel, formatFallbackThinkingLabel, useFooterModel } from "../../client/state/footer-model";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -45,6 +45,43 @@ describe("footer model metadata", () => {
   it("omits labels absent from the catalog rather than inventing names", () => {
     expect(footerModel(catalog, "missing", "high")).toEqual({ modelName: null, thinkingLabel: null });
     expect(footerModel({ ...catalog, models: undefined }, "gpt-6.1-sol", null).modelName).toBeNull();
+  });
+  it("matches effort-suffixed AGY model IDs against base catalog entries", () => {
+    const agyCatalog: PaseoProviderModelsResult = {
+      provider: "antigravity",
+      fetchedAt: "2026-12-23T00:00:00Z", requestId: "agy",
+      models: [
+        {
+          provider: "antigravity",
+          id: "gemini-4-hydrogen",
+          label: "Gemini Hydrogen",
+          defaultThinkingOptionId: "high",
+          thinkingOptions: [{ id: "high", label: "High" }, { id: "xhigh", label: "Extra High" }],
+        },
+        {
+          provider: "antigravity",
+          id: "gemini-4-neon",
+          label: "Gemini Neon",
+          defaultThinkingOptionId: "high",
+          thinkingOptions: [{ id: "high", label: "High" }],
+        },
+      ],
+    };
+    expect(footerModel(agyCatalog, "gemini-4-hydrogen-tiered-high", "high")).toEqual({
+      modelName: "Gemini Hydrogen",
+      thinkingLabel: "High",
+    });
+    expect(footerModel(agyCatalog, "gemini-4-neon-high", "high")).toEqual({
+      modelName: "Gemini Neon",
+      thinkingLabel: "High",
+    });
+    expect(footerModel(agyCatalog, "missing", "high")).toEqual({
+      modelName: null,
+      thinkingLabel: null,
+    });
+    expect(formatFallbackThinkingLabel("xhigh")).toBe("Extra High");
+    expect(formatFallbackThinkingLabel("high")).toBe("High");
+    expect(formatFallbackThinkingLabel(null)).toBeNull();
   });
 });
 
